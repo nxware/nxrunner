@@ -28,8 +28,10 @@ dieser Runner ein eigenes Polling-Protokoll (nxrunner.network.rs485_proto) und e
     Lese-/Schreibzugriff auf den Serial-Port (Gruppe dialout oder root). Beide Seiten mit derselben Baudrate.
 """
 import atexit
+import errno
 import collections
 import os
+import re
 import select
 import struct
 import threading
@@ -42,11 +44,25 @@ from nwebclient.runner import op
 
 from nxrunner.network.rs485_proto import ArqLink, BusMaster, BusSlave, BusTiming, MASTER_ADDR
 from nxrunner.network.serial import (Cmd, Check, InternetSharing, SerialNetChecks, WifiShare, esc, yes, which,
-                                     serial_devices, format_bytes, part_checks, part_form_wifi, BAUDS)
+                                     serial_devices, format_bytes, part_checks, part_form_wifi, BAUDS,
+                                     device_users)
 
 ROLES = {'client': "client (Slave, nutzt das Internet des edge)", 'edge': "edge (Master, teilt sein Internet)"}
 RS_KEYS = ('role', 'device', 'baud', 'address', 'clients', 'wifi_share', 'wifi_ssid', 'wifi_password', 'wifi_ifname')
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454ca, 0x0001, 0x1000
+RESOLV_MARK = '# nxrunner network_rs485'
+
+
+def read_resolv() -> str:
+    try:
+        with open('/etc/resolv.conf') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
+def resolv_nameservers() -> list:
+    return re.findall(r'^\s*nameserver\s+(\S+)', read_resolv(), re.M)
 
 
 def termios_baud(baud):
@@ -153,8 +169,8 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
     def __init__(self, type='network_rs485', role='client', device='/dev/ttyUSB0', baud=115200, address=2,
                  clients='2', subnet='10.98.0', ifname='nxrs485', mtu=1500, window=8, frag=96, frag_min=24,
                  frag_max=240, max_tries=16, guard_ms=0, reply_ms=80, wan=None, default_route=True,
-                 route_metric=10, sudo=True, autostart=False, wifi_share=False, wifi_ssid='nxrs485',
-                 wifi_password='', wifi_ifname='', wifi_band=''):
+                 route_metric=10, dns='1.1.1.1', sudo=True, autostart=False, wifi_share=False,
+                 wifi_ssid='nxrs485', wifi_password='', wifi_ifname='', wifi_band=''):
         super().__init__(type)
         self.role, self.device, self.baud = role, device, int(baud)
         self.address, self.clients, self.subnet, self.ifname = int(address), str(clients), subnet, ifname
@@ -162,6 +178,7 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
         self.arq = dict(window=window, frag=frag, frag_min=frag_min, frag_max=frag_max, max_tries=max_tries)
         self.guard_ms, self.reply_ms = float(guard_ms), float(reply_ms)
         self.default_route, self.route_metric = yes(default_route), int(route_metric)
+        self.dns, self.resolv_backup, self.dns_link_set = dns or '', None, False  # client: Nameserver bei Bedarf
         self.wifi_share, self.wifi_ssid, self.wifi_password = yes(wifi_share), wifi_ssid, wifi_password or ''
         self.wifi_ifname, self.wifi_band, self.wifi_state = wifi_ifname or '', wifi_band or '', ''
         self.cmd = Cmd(sudo, log=self.info)
@@ -235,7 +252,14 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
             return True, msg + self.start_wifi()
 
     def open_devices(self):
-        self.port = SerialPort(self.device, self.baud)
+        try:
+            self.port = SerialPort(self.device, self.baud)
+        except OSError as e:
+            if e.errno != errno.EBUSY:
+                raise
+            users = device_users(self.device, self.cmd)
+            raise RuntimeError(f"{self.device} ist belegt" + (" von " + ', '.join(users) if users else "")
+                               + " (pppd von network_serial? dort zuerst Trennen)") from e
         self.tun = Tun(self.ifname, self.cmd)
         self.tun.open()
         self.tun.configure(self.local_ip, self.mtu)
@@ -307,6 +331,34 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
             self.cmd.run('ip', 'route', 'del', 'default', 'dev', self.ifname)
             self.route_set = False
             self.note("edge antwortet nicht, Default-Route entfernt")
+        if self.route_set:
+            self.ensure_dns()
+
+    def ensure_dns(self):
+        """
+        Ohne Nameserver loest weder der client noch der WLAN-Hotspot (dnsmasq liest /etc/resolv.conf) Namen auf.
+        Traegt self.dns ein, wenn keiner da ist; bei systemd-resolved per resolvectl fuer das Interface.
+        """
+        if not self.dns:
+            return
+        servers = resolv_nameservers()
+        if servers == ['127.0.0.53'] and which('resolvectl'):
+            if not self.dns_link_set:
+                self.dns_link_set = self.cmd.run('resolvectl', 'dns', self.ifname, self.dns)[0]
+                self.cmd.run('resolvectl', 'domain', self.ifname, '~.')
+                self.note(f"DNS {self.dns} über resolvectl für {self.ifname}")
+        elif not servers:
+            if self.resolv_backup is None:
+                self.resolv_backup = read_resolv()
+            content = f"{RESOLV_MARK}\nnameserver {self.dns}\n"
+            ok, out = self.cmd.run('sh', '-c', 'printf "%s" "$1" > /etc/resolv.conf', 'sh', content)
+            self.note(f"/etc/resolv.conf war leer, nameserver {self.dns} eingetragen" if ok else "DNS: " + out)
+
+    def restore_dns(self):
+        """ stellt /etc/resolv.conf wieder her, wenn dort noch der eigene Eintrag steht """
+        if self.resolv_backup is not None and RESOLV_MARK in read_resolv():
+            self.cmd.run('sh', '-c', 'printf "%s" "$1" > /etc/resolv.conf', 'sh', self.resolv_backup)
+        self.resolv_backup, self.dns_link_set = None, False
 
     def start_wifi(self) -> str:
         if self.wifi is None:
@@ -343,6 +395,7 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
             self.tun.close()  # entfernt auch die Route
             self.tun = None
         self.route_set = False
+        self.restore_dns()
 
     def release_on_exit(self):
         try:
@@ -376,7 +429,7 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
     def checks(self) -> list:
         sc = SerialNetChecks(self.role, self.device, self.baud, wan=self.wan, cmd=self.cmd, wifi=self.wifi)
         checks = [sc.check_os(), sc.check_role(), self.check_baud(), self.check_tun(), sc.check_sudo(),
-                  sc.check_device(), sc.check_device_free(), sc.check_getty(), sc.check_modemmanager()]
+                  sc.check_device(), self.check_device_free(), sc.check_getty(), sc.check_modemmanager()]
         if self.role == 'edge':
             checks += [sc.check_iptables(), sc.check_wan(), sc.check_internet()]
         if self.wifi is not None:
@@ -391,6 +444,16 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
             return Check("Baudrate", 'fail', "termios fehlt", "Nur unter Linux nutzbar")
         except ValueError as e:
             return Check("Baudrate", 'fail', str(e), "z.B. 115200 oder 57600")
+
+    def check_device_free(self):
+        """ anders als bei pppd kann der Port nicht geteilt werden, belegt = fail (ausser durch diesen Runner) """
+        if self.running or not self.device or not os.path.exists(self.device):
+            return None
+        users = device_users(self.device, self.cmd)
+        if not users:
+            return Check("Port frei", 'ok', "kein Prozess nutzt den Port")
+        return Check("Port frei", 'fail', "belegt von: " + ', '.join(users),
+                     "pppd: bei network_serial Trennen oder sudo pkill -f 'linkname nxserial'")
 
     def check_tun(self):
         if os.path.exists('/dev/net/tun'):
@@ -425,6 +488,20 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
     def op_check(self):
         checks = self.checks()
         return self.success(ok=SerialNetChecks.ok(checks), checks=[c.to_dict() for c in checks])
+
+    @op("WLAN-Hotspot des client starten", result={'success': 'bool', 'message': 'str'})
+    def wifi_start(self):
+        if self.wifi is None:
+            return self.fail("WLAN-Freigabe ist nicht aktiviert (nur Rolle client, wifi_share)")
+        ok, self.wifi_state = self.wifi.start()
+        return self.success(self.wifi_state, ui_reload=True) if ok else self.fail(self.wifi_state)
+
+    @op("WLAN-Hotspot trennen, die RS-485-Verbindung bleibt", result={'success': 'bool', 'message': 'str'})
+    def wifi_stop(self):
+        if which('nmcli'):
+            WifiShare(self.cmd).stop()  # auch, wenn wifi_share inzwischen abgeschaltet wurde
+        self.wifi_state = ''
+        return self.success("WLAN-Hotspot getrennt", ui_reload=True)
 
     @op("Einstellungen ändern (nur gestoppt)", result={'success': 'bool', 'message': 'str'}, name='configure')
     def op_configure(self, role: str = '', device: str = '', baud: str = '', address: str = '', clients: str = '',
@@ -476,15 +553,26 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
             p.prop("Rolle", esc(ROLES.get(self.role, self.role)))
             p.prop("Gerät", esc(f"{self.device} @ {self.baud} Baud"))
             p.prop("Interface", esc(f"{self.ifname} {self.local_ip}/24"))
-            for key, title in (('nat_wan', "Geteilt über"), ('wifi_state', "WLAN-Hotspot"),
-                               ('last_error', "Letzter Fehler")):
+            for key, title in (('nat_wan', "Geteilt über"), ('last_error', "Letzter Fehler")):
                 if st[key]:
                     p.prop(title, esc(st[key]))
             if self.role == 'client' and self.running:
                 p.prop("Default-Route", "über " + esc(self.ifname) if self.route_set else "nicht gesetzt")
+                p.prop("DNS", esc(', '.join(resolv_nameservers()) or "keiner in /etc/resolv.conf"))
             p.div(self.btn("Verbinden", 'start', "Öffnet den Port, legt das TUN-Interface an und startet das Polling")
                   + self.btn("Trennen", 'stop', "Beendet die Verbindung, entfernt Interface, NAT und Route")
                   + self.btn("Neu verbinden", 'restart', "Trennt und baut die Verbindung neu auf"))
+            self.part_wifi(p)
+
+    def part_wifi(self, p: base.Page):
+        wifi = self.wifi
+        if wifi is None:
+            return
+        p.prop("WLAN-Hotspot", esc(f"{self.wifi_ssid} ({'aktiv' if wifi.is_active() else 'aus'})"))
+        if self.wifi_state:
+            p.prop("WLAN-Start", esc(self.wifi_state))
+        p.div(self.btn("Hotspot starten", 'wifi_start', "Gibt die Internetverbindung per WLAN an Geräte weiter")
+              + self.btn("Hotspot trennen", 'wifi_stop', "Schaltet den WLAN-Hotspot ab, die RS-485-Verbindung bleibt"))
 
     def state_text(self) -> str:
         if not self.running:
