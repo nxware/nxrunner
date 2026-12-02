@@ -23,6 +23,11 @@ dieser Runner ein eigenes Polling-Protokoll (nxrunner.network.rs485_proto) und e
         {"type": "network_rs485", "op": "stop"}
         {"type": "network_rs485", "op": "status"}
         {"type": "network_rs485", "op": "check"}
+        {"type": "network_rs485", "op": "nxesp_send", "cmd": "setd 10 1 ;"}   Broadcast an alle nxesp-Runner
+
+    NxEsp: Pakete mit dem Flag NXESP enthalten eine Befehlszeile, die an den Runner nxesp_runner (Standard 'nxesp',
+    nwebclient.runner.nx.NxEspCommandExecutor) uebergeben wird. Der edge verteilt Befehle eines clients an alle
+    uebrigen clients weiter, ein Befehl erreicht so jeden Teilnehmer genau einmal.
 
     Voraussetzungen (Linux): /dev/net/tun, Rechte ueber sudo -n (ip, sysctl, iptables/nft, nmcli) oder root,
     Lese-/Schreibzugriff auf den Serial-Port (Gruppe dialout oder root). Beide Seiten mit derselben Baudrate.
@@ -170,8 +175,10 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
                  clients='2', subnet='10.98.0', ifname='nxrs485', mtu=1500, window=8, frag=96, frag_min=24,
                  frag_max=240, max_tries=16, guard_ms=0, reply_ms=80, wan=None, default_route=True,
                  route_metric=10, dns='1.1.1.1', sudo=True, autostart=False, wifi_share=False,
-                 wifi_ssid='nxrs485', wifi_password='', wifi_ifname='', wifi_band=''):
+                 wifi_ssid='nxrs485', wifi_password='', wifi_ifname='', wifi_band='', nxesp_runner='nxesp'):
         super().__init__(type)
+        self.nxesp_runner = nxesp_runner  # Runner fuer empfangene NxEsp-Befehle (NxEspCommandExecutor)
+        self.nxesp_log = collections.deque(maxlen=30)
         self.role, self.device, self.baud = role, device, int(baud)
         self.address, self.clients, self.subnet, self.ifname = int(address), str(clients), subnet, ifname
         self.mtu, self.wan, self.nft_table = int(mtu), wan, 'nxrs485'
@@ -268,13 +275,47 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
         if self.role == 'edge':
             self.enable_sharing()
 
+    def new_link(self, peer) -> ArqLink:
+        return ArqLink(peer, self.tun.write, on_nxesp=lambda line: self.on_nxesp(peer, line), **self.arq)
+
+    # ------------------------------------------------------------------
+    # NxEsp-Befehle (Flag NXESP): Broadcast an die nxesp-Runner aller Teilnehmer
+    # ------------------------------------------------------------------
+
+    def send_nxesp(self, line: str, exclude=None) -> int:
+        """ edge: an alle clients (ausser exclude), client: an den edge, der weiterverteilt. :return: Anzahl """
+        if not self.running:
+            raise RuntimeError("Verbindung läuft nicht")
+        count = sum(1 for peer, link in self.links.items() if peer != exclude and link.enqueue_nxesp(line))
+        self.bus.wake.set()
+        return count
+
+    def on_nxesp(self, peer, line: str):
+        """ vom Bus (Bus-Thread): ausfuehren lassen, der edge verteilt an die uebrigen clients weiter """
+        self.nxesp_log.append(time.strftime('%H:%M:%S ') + f"von {self.subnet}.{peer}: {line}")
+        if self.role == 'edge':
+            self.send_nxesp(line, exclude=peer)
+        threading.Thread(target=self.run_nxesp, args=(line,), daemon=True).start()  # Befehle koennen dauern
+
+    def run_nxesp(self, line: str):
+        disp = self.getParentClass(r.LazyDispatcher)
+        job = {'type': self.nxesp_runner, 'cmd': line}
+        if disp is None or not disp.canExecute(job):
+            self.note(f"NxEsp: kein Runner {self.nxesp_runner} für '{line}'")
+            return
+        try:
+            result = disp.execute(job)
+            self.nxesp_log.append(time.strftime('%H:%M:%S ') + f"  -> {result.get('result', result) if isinstance(result, dict) else result}")
+        except Exception as e:
+            self.note(f"NxEsp '{line}': {e}")
+
     def start_threads(self):
         timing = BusTiming(self.baud, self.guard_ms, self.reply_ms)
         if self.role == 'edge':
-            self.links = {a: ArqLink(a, self.tun.write, **self.arq) for a in self.client_addresses()}
+            self.links = {a: self.new_link(a) for a in self.client_addresses()}
             self.bus = BusMaster(self.port, self.links, timing)
         else:
-            self.links = {MASTER_ADDR: ArqLink(MASTER_ADDR, self.tun.write, **self.arq)}
+            self.links = {MASTER_ADDR: self.new_link(MASTER_ADDR)}
             self.bus = BusSlave(self.port, self.links[MASTER_ADDR], self.address, timing)
         self.running, self.started = True, time.time()
         self.threads = [threading.Thread(target=self.run_bus, daemon=True, name='rs485-bus'),
@@ -489,6 +530,18 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
         checks = self.checks()
         return self.success(ok=SerialNetChecks.ok(checks), checks=[c.to_dict() for c in checks])
 
+    @op("NxEsp-Befehl an die nxesp-Runner aller Teilnehmer am Bus senden (Broadcast)",
+        result={'success': 'bool', 'message': 'str'}, name='nxesp_send')
+    def op_nxesp_send(self, cmd: str = ''):
+        if not cmd.strip():
+            return self.fail("cmd fehlt, z.B. setd 10 1 ;")
+        try:
+            count = self.send_nxesp(cmd.strip())
+        except RuntimeError as e:
+            return self.fail(str(e))
+        self.nxesp_log.append(time.strftime('%H:%M:%S ') + f"gesendet ({count}): {cmd.strip()}")
+        return self.success(f"an {count} Gegenstelle(n) gesendet", ui_reload=True)
+
     @op("WLAN-Hotspot des client starten", result={'success': 'bool', 'message': 'str'})
     def wifi_start(self):
         if self.wifi is None:
@@ -534,11 +587,20 @@ class NetworkOverRS485(InternetSharing, r.BaseJobExecutor):
     def btn(self, title, op_name, hint, **params):
         return self.action_btn(dict(type=self.type, op=op_name, title=title, **params), hint=hint)
 
+    def part_nxesp(self, p: base.Page):
+        with p.section(h="NxEsp-Befehle"):
+            p.form_input('cmd', "Befehl", id='rs_nxesp_cmd', value='',
+                         hint="z.B. setd 10 1 ; – wird an den Runner " + esc(self.nxesp_runner) + " aller Teilnehmer gesendet")
+            p.div(self.action_btn_parametric("Senden", dict(type=self.type, op='nxesp_send', cmd='#rs_nxesp_cmd'),
+                                             hint="Sendet den Befehl als Broadcast über den RS-485-Bus"))
+            p.pre(esc('\n'.join(reversed(self.nxesp_log)) or "Noch keine Befehle"))
+
     def part_index(self, p: base.Page, params={}):
         self.part_state(p)
         if self.running:
             self.part_links(p)
             self.part_line(p)
+            self.part_nxesp(p)
         else:
             self.part_settings(p)
             with p.section(h="Voraussetzungen"):

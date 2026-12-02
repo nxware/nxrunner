@@ -20,6 +20,8 @@ Robustheit fuer gestoerte Leitungen:
     weiter und setzt die Zusammensetzung am naechsten FIRST-Fragment neu auf.
 
 Rahmen (vor COBS): dst(1) src(1) flags(1) sess(1) seq(2) base(2) ack(2) sack(4) payload(n) crc32(4)
+NxEsp-Befehle laufen als eigene 'Pakete' mit dem Flag NXESP auf allen Fragmenten durch dieselbe
+Fragmentierung und Wiederholung wie IP (zuverlaessig, in Reihenfolge), siehe docs/NetworkRS485.md
 """
 import collections
 import random
@@ -31,6 +33,7 @@ import zlib
 MASTER_ADDR = 1
 
 DATA, FIRST, LAST, END = 1, 2, 4, 8
+NXESP = 16  # Paket ist kein IP-Paket, sondern eine NxEsp-Befehlszeile (UTF-8) fuer den Runner nxesp
 SACK_BITS = 32
 MAX_PACKET = 65535
 
@@ -203,8 +206,9 @@ class ArqLink:
     rx_expected (kumulativ), rx_ooo (vorab empfangene Fragmente), rx_partial (Paket im Aufbau).
     """
 
-    def __init__(self, peer, deliver, window=8, frag=96, frag_min=24, frag_max=240, max_tries=16, queue=32):
-        self.peer, self.deliver = peer, deliver
+    def __init__(self, peer, deliver, window=8, frag=96, frag_min=24, frag_max=240, max_tries=16, queue=32,
+                 on_nxesp=None):
+        self.peer, self.deliver, self.on_nxesp = peer, deliver, on_nxesp
         self.window = max(1, min(int(window), SACK_BITS))
         self.frag_min, self.frag_max = int(frag_min), min(int(frag_max), 240)
         self.frag = max(self.frag_min, min(int(frag), self.frag_max))
@@ -215,9 +219,10 @@ class ArqLink:
         self.inflight = collections.OrderedDict()
         self.next_seq = random.randint(0, 0xFFFF)
         self.base = self.next_seq
-        self.tx_current = None  # [pkt_id, data, offset]
+        self.tx_current = None  # [pkt_id, data, offset, extra_flags]
         self.pkt_counter = 0
         self.rx_sess, self.rx_expected, self.rx_ooo, self.rx_partial = None, 0, {}, None
+        self.rx_kind = 0  # NXESP, wenn das Paket im Aufbau ein NxEsp-Befehl ist
         self.retx_avg = 0.0
         self.last_seen = 0.0
         self.stats = LinkStats()
@@ -226,13 +231,17 @@ class ArqLink:
 
     # --- Sender ---------------------------------------------------------
 
-    def enqueue(self, packet: bytes) -> bool:
+    def enqueue(self, packet: bytes, flags=0) -> bool:
+        """ :param flags: 0 fuer IP-Pakete, NXESP fuer NxEsp-Befehle """
         with self.lock:
             if len(self.packets) >= self.queue_max:
                 self.stats.drop_queue += 1  # Tail-Drop: alte Pakete zuerst, kein Puffer-Stau
                 return False
-            self.packets.append(packet)
+            self.packets.append((packet, flags))
             return True
+
+    def enqueue_nxesp(self, line: str) -> bool:
+        return self.enqueue(line.encode('utf-8'), NXESP)
 
     def has_pending(self) -> bool:
         return bool(self.inflight or self.packets or self.tx_current)
@@ -245,13 +254,13 @@ class ArqLink:
                     if not self.packets:
                         return
                     self.pkt_counter += 1
-                    self.tx_current = [self.pkt_counter, self.packets.popleft(), 0]
-            pkt, data, off = self.tx_current
+                    self.tx_current = [self.pkt_counter, *self.packets.popleft(), 0]
+            pkt, data, extra, off = self.tx_current
             chunk = data[off:off + self.frag]
-            flags = DATA | (FIRST if off == 0 else 0) | (LAST if off + len(chunk) >= len(data) else 0)
+            flags = DATA | extra | (FIRST if off == 0 else 0) | (LAST if off + len(chunk) >= len(data) else 0)
             self.inflight[self.next_seq] = Fragment(self.next_seq, pkt, chunk, flags)
             self.next_seq = (self.next_seq + 1) & 0xFFFF
-            self.tx_current = None if flags & LAST else [pkt, data, off + len(chunk)]
+            self.tx_current = None if flags & LAST else [pkt, data, extra, off + len(chunk)]
 
     def drop_head_packet(self):
         """ verwirft das Paket des aeltesten Fragments nach zu vielen Versuchen """
@@ -339,7 +348,7 @@ class ArqLink:
     def accept(self, f: Frame):
         """ setzt Pakete in seq-Reihenfolge zusammen, ohne FIRST wird bis zum naechsten Paketanfang verworfen """
         if f.flags & FIRST:
-            self.rx_partial = bytearray()
+            self.rx_partial, self.rx_kind = bytearray(), f.flags & NXESP
         if self.rx_partial is None:
             return
         self.rx_partial += f.payload
@@ -349,7 +358,10 @@ class ArqLink:
             packet, self.rx_partial = bytes(self.rx_partial), None
             self.stats.rx_packets += 1
             self.stats.rx_bytes += len(packet)
-            self.deliver(packet)
+            if not self.rx_kind:
+                self.deliver(packet)
+            elif self.on_nxesp is not None:
+                self.on_nxesp(packet.decode('utf-8', 'replace'))
 
     # --- Turn-Ende: Anpassung und Messung -------------------------------
 

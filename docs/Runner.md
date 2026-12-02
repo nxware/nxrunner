@@ -39,6 +39,7 @@ Registrierte Runner (Entry-Points `nweb_runner` in `pyproject.toml`, ladbar übe
 | `trello` | `nxrunner.apis:Trello` | Boards eines Trello-Kontos | `py-trello` |
 | `website` | `nxrunner.web:WebsiteController` | Webseite im Browser per Userscript steuern, CSS-Selektoren, Daten auslesen/ändern | `flask` |
 | `deployments` | `nxrunner.projects:Deployments` | Git-Checkouts per SSH mit origin vergleichen und aktualisieren | (`ssh`-Client) |
+| `pgraph` | `nxrunner.projects:ProjectGraph` | Aufklappbarer Graph über die Projekte aus `repos`: Doku, Packages, Klassen, Methoden (AST), Abhängigkeiten und Aufrufe, Quellcode | – |
 | `gitlab_agent` | `nxrunner.projects.gitlab:GitlabAgentRunner` | GitLab-Issues (Labels Agent+TODO) automatisch von einem Runner mit `do_issue` bearbeiten lassen | `requests` |
 | `remote_runner` | `nxrunner.jobstore:RemoteRunner` | Runner einer anderen Instanz über einen Job-Speicher ausführen | |
 

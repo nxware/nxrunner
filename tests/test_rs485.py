@@ -4,7 +4,7 @@ import threading
 import time
 
 from nxrunner.network.rs485_proto import (cobs_encode, cobs_decode, Frame, FrameReader, ArqLink, BusMaster,
-                                          BusSlave, BusTiming, DATA, FIRST, LAST, END)
+                                          BusSlave, BusTiming, DATA, FIRST, LAST, END, NXESP)
 
 
 class SimPort:
@@ -117,3 +117,36 @@ def test_bus_bad_line_delivers_everything_in_order():
     sent_m, sent_s, got_m, got_s, link, reader = run_bus(0.003)
     assert got_s == sent_m and got_m == sent_s
     assert reader.bad > 0 and link.stats.retransmits > 0
+
+
+def test_nxesp_is_separated_from_ip():
+    got_ip, got_cmd = [], []
+    tx = ArqLink(2, None, frag=24)
+    rx = ArqLink(1, got_ip.append, on_nxesp=got_cmd.append)
+    tx.enqueue(b'IP' * 30)
+    tx.enqueue_nxesp('setd 10 1 ; ' + 'x' * 50)  # laenger als ein Fragment
+    tx.enqueue(b'ip2')
+    for f in tx.build_turn(1):
+        rx.on_frame(f)
+    assert got_ip == [b'IP' * 30, b'ip2']
+    assert got_cmd == ['setd 10 1 ; ' + 'x' * 50]
+
+
+def test_nxesp_over_bad_line():
+    port_m, port_s = sim_pair(0.003)
+    timing = BusTiming(115200, reply_ms=30)
+    cmds = []
+    link_m = ArqLink(2, lambda p: None, max_tries=200)
+    link_s = ArqLink(1, lambda p: None, max_tries=200, on_nxesp=cmds.append)
+    master, slave = BusMaster(port_m, {2: link_m}, timing, idle_poll=0.005), BusSlave(port_s, link_s, 2, timing)
+    for x in (master, slave):
+        threading.Thread(target=x.run, daemon=True).start()
+    sent = [f'setd {i} 1 ;' for i in range(20)]
+    for line in sent:
+        link_m.enqueue_nxesp(line)
+    end = time.time() + 30
+    while time.time() < end and len(cmds) < len(sent):
+        time.sleep(0.05)
+    master.stop.set()
+    slave.stop.set()
+    assert cmds == sent

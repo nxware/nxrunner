@@ -1,0 +1,76 @@
+/* ProjectGraph (nxrunner.projects.pgraph), Theme per Klasse pg-dark auf <html> */
+:root {
+  --pg-bg: #fafafa; --pg-panel: rgba(255, 255, 255, 0.92); --pg-border: #ccc; --pg-text: #222;
+  --pg-src-bg: #ffffff; --pg-src-border: #c8ccd2; --pg-src-head: #eef1f4; --pg-muted: #6e7781;
+  --pg-dep: #c97516; --pg-ext: #a21caf; --pg-mention: #0e7490; --pg-link: #475569; --pg-call: #2f6fd8; --pg-inherit: #1e8c4c;
+  --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-comment: #6e7781; --hl-number: #0550ae;
+  --hl-title: #8250df; --hl-builtin: #953800; --hl-meta: #116329; --hl-attr: #0550ae;
+}
+html.pg-dark {
+  --pg-bg: #16181d; --pg-panel: rgba(30, 33, 40, 0.94); --pg-border: #444a55; --pg-text: #dde1e6;
+  --pg-src-bg: #1d2027; --pg-src-border: #3d434e; --pg-src-head: #262a33; --pg-muted: #8b949e;
+  --pg-dep: #f0a050; --pg-ext: #e879f9; --pg-mention: #22d3ee; --pg-link: #cbd5e1; --pg-call: #6aa6ff; --pg-inherit: #4fd08a;
+  --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-comment: #8b949e; --hl-number: #79c0ff;
+  --hl-title: #d2a8ff; --hl-builtin: #ffa657; --hl-meta: #7ee787; --hl-attr: #79c0ff;
+}
+#pgraph-wrap { position: fixed; inset: 0; z-index: 1000; background: var(--pg-bg); }
+#pgraph { position: absolute; inset: 0; }
+#pgraph-overlays { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+#pgraph-toolbar { position: fixed; top: 8px; left: 8px; z-index: 1001; background: var(--pg-panel);
+  border: 1px solid var(--pg-border); border-radius: 6px; padding: 6px 10px; font: 13px sans-serif;
+  color: var(--pg-text); }
+#pgraph-toolbar a { color: var(--pg-call); }
+#pgraph-toolbar button { margin-left: 4px; }
+.pgraph-legend { font-size: 12px; margin-top: 4px; color: var(--pg-muted); }
+.pg-leg-ext { color: var(--pg-ext); } .pg-leg-mention { color: var(--pg-mention); } .pg-leg-link { color: var(--pg-link); }
+.pg-leg-dep { color: var(--pg-dep); } .pg-leg-call { color: var(--pg-call); } .pg-leg-inherit { color: var(--pg-inherit); }
+
+/* Quellcode-/Doku-Knoten: HTML ueber dem Platzhalter-Knoten des Canvas */
+.pg-src { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: var(--pg-src-bg);
+  color: var(--pg-text); border: 1px solid var(--pg-src-border); border-radius: 6px; overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18); font-size: 12px; }
+/* Inhalt scrollbar und markierbar, Kopfzeile laesst Maus-Events zum Canvas durch (Knoten ziehen) */
+.pg-src-body { pointer-events: auto; max-height: 560px; overflow: auto; }
+.pg-src-close { pointer-events: auto; float: right; margin: -2px -4px 0 8px; padding: 0 5px; border: 0;
+  background: none; color: var(--pg-muted); font: 13px/1.2 sans-serif; cursor: pointer; border-radius: 3px; }
+.pg-src-close:hover { background: var(--pg-src-border); color: var(--pg-text); }
+html.pg-dark div.vis-tooltip { background: var(--pg-panel); color: var(--pg-text); border-color: var(--pg-border); }
+.pg-src-head { background: var(--pg-src-head); color: var(--pg-muted); padding: 3px 8px; font: 11px sans-serif;
+  border-bottom: 1px solid var(--pg-src-border); white-space: nowrap; }
+.pg-src pre { margin: 0; padding: 8px 10px; font: 12px/1.4 Consolas, 'DejaVu Sans Mono', monospace;
+  white-space: pre; background: transparent; color: var(--pg-text); }
+.pg-src code { background: transparent; color: inherit; padding: 0; }
+.pg-md { width: 640px; padding: 4px 14px 10px; font: 13px/1.5 sans-serif; }
+.pg-md h1, .pg-md h2, .pg-md h3 { margin: 0.7em 0 0.3em; line-height: 1.25; color: var(--pg-text); }
+.pg-md h1 { font-size: 1.5em; } .pg-md h2 { font-size: 1.25em; } .pg-md h3 { font-size: 1.1em; }
+.pg-md a { color: var(--pg-call); }
+.pg-md code { background: var(--pg-src-head); padding: 0 3px; border-radius: 3px; font-size: 0.92em;
+  font-family: Consolas, 'DejaVu Sans Mono', monospace; }
+.pg-md pre { background: var(--pg-src-head); border-radius: 4px; padding: 6px 8px; white-space: pre-wrap; }
+.pg-md pre code { padding: 0; }
+.pg-md table { border-collapse: collapse; margin: 0.5em 0; }
+.pg-md th, .pg-md td { border: 1px solid var(--pg-src-border); padding: 2px 6px; text-align: left; }
+.pg-md blockquote { margin: 0.5em 0; padding-left: 10px; border-left: 3px solid var(--pg-src-border);
+  color: var(--pg-muted); }
+
+/* highlight.js-Tokens, Farben aus dem Theme */
+.hljs-keyword, .hljs-selector-tag, .hljs-type { color: var(--hl-keyword); }
+.hljs-string, .hljs-regexp, .hljs-symbol { color: var(--hl-string); }
+.hljs-comment, .hljs-quote { color: var(--hl-comment); font-style: italic; }
+.hljs-number, .hljs-literal, .hljs-variable { color: var(--hl-number); }
+.hljs-title, .hljs-section { color: var(--hl-title); }
+.hljs-built_in { color: var(--hl-builtin); }
+.hljs-meta, .hljs-meta .hljs-keyword { color: var(--hl-meta); }
+.hljs-attr, .hljs-attribute, .hljs-params { color: var(--hl-attr); }
+.hljs-emphasis { font-style: italic; } .hljs-strong { font-weight: bold; }
+
+/* Rechtsklick-Menue */
+#pgraph-menu { position: fixed; z-index: 1002; min-width: 180px; background: var(--pg-panel);
+  border: 1px solid var(--pg-border); border-radius: 6px; padding: 4px 0; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  font: 13px sans-serif; color: var(--pg-text); }
+#pgraph-menu .pg-menu-head { padding: 3px 12px 5px; color: var(--pg-muted); font-size: 11px;
+  border-bottom: 1px solid var(--pg-border); margin-bottom: 3px; max-width: 260px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+#pgraph-menu button { display: block; width: 100%; text-align: left; background: none; border: 0; margin: 0;
+  padding: 5px 12px; font: inherit; color: inherit; cursor: pointer; }
+#pgraph-menu button:hover { background: var(--pg-src-head); }

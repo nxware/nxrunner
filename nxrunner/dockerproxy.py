@@ -224,7 +224,7 @@ class DockerProxy(r.BaseJobExecutor):
         if local:
             src += 'RUN pip install --no-cache-dir ' + ' '.join(f'/src/{name}' for name in local) + '\n'
         return (f'FROM {BASE_IMAGE}\n'
-                'ENV PYTHONUNBUFFERED=1 SERVER=waitress\n'
+                'ENV PYTHONUNBUFFERED=1 server=waitress SERVER=waitress\n'  # SERVER fuer nwebclient-Versionen ohne server
                 + git +
                 f'RUN pip install --no-cache-dir flask waitress {packages}\n'
                 + src +

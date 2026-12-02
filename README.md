@@ -8,10 +8,12 @@ System Automation made simple.
 Der Runner wird über die `nweb.json` oder das `nx.d`-Verzeichnis konfiguriert. Die `nweb.json` wird in `.` oder `/etc` gesucht.
 
 ```
-python -m nwebclient.runner --rest
+python -m nxrunner serv
 ```
 
 Default-Port für das Webinterface ist `7070` (`--port 7070`)
+
+[See more](docs/Run.md)
 
 ### Mit pipx
 

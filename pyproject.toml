@@ -1,7 +1,7 @@
 [project]
 name = "nxrunner"
 description = "Backup System"
-version = "1.0.10"
+version = "1.0.11"
 requires-python = ">=3.10"
 dependencies = ["nwebclient", "waitress", "flask"]
 
@@ -71,6 +71,7 @@ network_manager = "nxrunner.network.networkmanager:NetworkManager"
 network_serial_setup = "nxrunner.network.serial:SerialSetup"
 network_rs485 = "nxrunner.network.rs485:NetworkOverRS485"
 projects = "nxrunner.projects:Projects"
+pgraph = "nxrunner.projects:ProjectGraph"
 deployments = "nxrunner.projects:Deployments"
 anemometer_kalib = "nxrunner.app.anemometer:AnemometerKalibrierung"
 anemometer = "nxrunner.app.anemometer:Anemometer"

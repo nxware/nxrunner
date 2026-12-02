@@ -108,9 +108,13 @@ def serv():
     from nxrunner import ui
     args = u.Args()
     args.argv.append('--rest')
-    if args.get('SERVER') is None:
-        # Produktionsserver, Flask-Entwicklungsserver mit --SERVER flask
-        args.argv.extend(['--SERVER', 'waitress'])
+    host = args.getValue('host')
+    if host is not None and not args.hasFlag('HOST'):
+        # nwebclient liest HOST (Gross-/Kleinschreibung), --host als Alias
+        args.argv.extend(['--HOST', host])
+    if args.get('server') is None and args.get('SERVER') is None:
+        # Produktionsserver, Flask-Entwicklungsserver mit --server flask
+        args.argv.extend(['--server', 'waitress'])
     r.run(args, ui.NxRunner())
 
 
