@@ -12,9 +12,10 @@ from nwebclient import web as w
 from nwebclient import dev as d
 
 from nxrunner.jobstore import JobStoreMixin
+from nxrunner.db.mongo_browser import MongoBrowserMixin
 
 
-class MongoDB(r.BaseJobExecutor, JobStoreMixin):
+class MongoDB(MongoBrowserMixin, r.BaseJobExecutor, JobStoreMixin):
     """
      cfg mongo_url
 
@@ -28,6 +29,7 @@ class MongoDB(r.BaseJobExecutor, JobStoreMixin):
        ts      Zeitpunkt des Einstellens, Jobs werden in dieser Reihenfolge ausgefuehrt
 
      Job-Speicher (op=cenqueue, op=cresult) siehe nxrunner.jobstore:JobStoreMixin
+     Datenbank-Browser (Ansichten, Bearbeiten, Loeschen) siehe nxrunner.db.mongo_browser:MongoBrowserMixin
     """
     MODULES = ['pymongo']
 
@@ -46,7 +48,7 @@ class MongoDB(r.BaseJobExecutor, JobStoreMixin):
         self.define_sig(d.PStr('op', 'done_writer'), d.PStr('emitter', ''))
         self.define_sig(d.PStr('op', 'enqueue'), d.PStr('jobdef'))
         self.define_job_store_sigs()
-        self.define_sig(d.PStr('op', 'delete_doc'), d.PStr('db'), d.PStr('collection'), d.PStr('id'))
+        self.define_browser_sigs()
         if args is None:
             args = u.Args()
         if connection_url is None:
@@ -271,19 +273,6 @@ class MongoDB(r.BaseJobExecutor, JobStoreMixin):
             return value
         return str(value)
 
-    def part_db(self, p: b.Page, params={}):
-        dbname = params['db']
-        p.h2(f"DB: {dbname}")
-        p.ul(map(lambda x: w.a(x, self.link(self.part_col, db=dbname, col=x)), self.list_collection_names(dbname)))
-
-    def part_col(self, p: b.Page, params={}):
-        dbname = params['db']
-        colname = params['col']
-        limit = params.get('limit', 50)
-        p.h2(f"DB: {dbname} Collection: {colname}")
-        rows = list(self.find(dbname, colname, {}, limit=int(limit)))
-        p.pre(json.dumps(rows, indent=2, default=self.json_util.default))
-
     def grid_rows(self, rows) -> list:
         """ Mongo-Dokumente fuer p.grid() serialisierbar machen """
         result = []
@@ -433,8 +422,3 @@ class MongoDB(r.BaseJobExecutor, JobStoreMixin):
         if delete:
             col.delete_one({'_id': doc['_id']})
         return self.bson_safe(result)
-
-    def execute_delete_doc(self, data: dict):
-        from bson import ObjectId
-        res = self.delete_one(data['db'], data['collection'], dict(_id=ObjectId(data['id'])))
-        return self.success(deleted=res.deleted_count, ui_reload=True)
