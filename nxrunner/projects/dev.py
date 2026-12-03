@@ -25,8 +25,12 @@ from nwebclient import base as b
 from nwebclient import web as w
 from nwebclient import dev
 
+from nxrunner.projects import metrics as pm
+from nxrunner.projects.metrics import view as mv
 
-SOURCE_EXTS = ['java', 'py', 'html', 'css', 'js', 'ts', 'php', 'rt', 'kt', 'h', 'c', 'cpp', 'rs']
+
+SOURCE_EXTS = ['java', 'py', 'html', 'css', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'php', 'rt', 'kt',
+               'h', 'c', 'cpp', 'cc', 'cxx', 'hpp', 'hh', 'rs']
 
 DOC_EXTS = ['md', 'txt']
 
@@ -1049,6 +1053,9 @@ class ProjectDir(r.BaseJobExecutor):
     # Anzahl der Zeilen vor und nach einem TODO in der TODO-Ansicht
     TASK_CONTEXT_LINES = 3
 
+    # Sekunden, die berechnete Metriken zwischengespeichert werden
+    METRICS_TTL = 300
+
     def __init__(self, path='', props: dict = None):
         super().__init__(path.strip('/').split('/')[-1])
         self.path = path
@@ -1222,8 +1229,40 @@ class ProjectDir(r.BaseJobExecutor):
                 line_count += len(u.file_get_lines(f))
         return line_count
 
+    def source_files(self):
+        """
+        Versionierte Quelltextdateien ohne exclude_filter als Liste von (absoluter Pfad, relativer Pfad)
+        """
+        res = []
+        for f in self.glob(use_exclude_filter=True):
+            rel_path = self.to_rel_path(f).replace('\\', '/').lstrip('/')
+            if os.path.isfile(f) and is_source_file(f) and self.is_file_versionized(rel_path):
+                res.append((f, rel_path))
+        return res
+
+    def code_metrics(self, refresh: bool = False) -> pm.ProjectMetrics:
+        """ Metriken des Projekts, METRICS_TTL Sekunden zwischengespeichert """
+        cached = getattr(self, '_metrics_cache', None)
+        if cached is not None and not refresh and time.time() - cached[0] < self.METRICS_TTL:
+            return cached[1]
+        m = pm.analyze_dir(self.path, self.source_files())
+        self._metrics_cache = (time.time(), m)
+        return m
+
+    @op("Code-Metriken des Projekts oder eines Unterverzeichnisses: Zeilen je Sprache, Klassen, Funktionen, "
+        "Komplexitaet, Parameter, Schachtelung, Duplikate, Test-Anteil, Hotspots; "
+        "mit children die Kennzahlen der direkten Unterverzeichnisse/Dateien",
+        result={'success': 'bool', 'summary': 'dict'})
+    def metrics(self, directory: str = '', details: bool = False, children: bool = False, refresh: bool = False):
+        m = self.code_metrics(refresh).subset(mv.clean_dir(directory))
+        res = m.to_dict() if details else {'summary': m.summary()}
+        if children:
+            res['children'] = pm.children(m, mv.clean_dir(directory))
+        return {'success': True, **res}
+
     def part_metrics(self, p: base.Page, params={}):
-        p.prop("Lines of Code", self.get_lines_of_code())
+        m = self.code_metrics(refresh='refresh' in params)
+        mv.MetricsView(self, params).render(p, m, self._metrics_cache[0])
 
     def part_file(self, p: base.Page, params={}):
         # TODO Syntaxhighlighting etc.
