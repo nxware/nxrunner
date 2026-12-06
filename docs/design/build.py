@@ -136,7 +136,7 @@ def el_badges(p):
 def el_menu(p):
     p.div("Inhalt des Runners")
     p('<ul class="nx_menu">' + ''.join(f'<li><a href="#" title="{t}">{t}</a></li>'
-                                       for t in ["StdOut", "Events", "Vars", "Help", "Run", "Sigs"]) + '</ul>')
+                                       for t in ["StdOut", "Events", "Vars", "Help", "OpenAPI", "Sigs", "Buttons"]) + '</ul>')
 
 
 ELEMENTS = [

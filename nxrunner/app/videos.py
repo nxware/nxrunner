@@ -4,7 +4,8 @@ Videos aus einem Verzeichnis anzeigen, beschneiden und komprimiert herunterladen
 Videos, zeigt die Videos eines Verzeichnisses:
     Navigation: Index (Videos im Hauptverzeichnis), Browse (Verzeichnisse, werden erst beim Oeffnen gelesen),
                 Videos (alle in Index und Browse gefundenen Videos, mit Link zum Upload im Video-Runner)
-                Die Liste der gefundenen Videos liegt in der nweb-Persistence (system__setting nxrunner.<type>.found),
+                Die Pfade der gefundenen Videos liegen in der Tabelle nxrunner__video (runner, path, found)
+                der nweb-Persistence,
                 ohne Persistence nur im Speicher.
     Ein ausgewaehltes Video wird im Video-Runner geoeffnet. Fehlt dieser im Dispatcher, wird er angelegt.
 
@@ -29,12 +30,12 @@ Video, Editor fuer ein einzelnes Video:
 
     Benoetigt ffmpeg im PATH.
 """
-import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import mimetypes
 import urllib.parse
 from io import BytesIO
@@ -584,8 +585,9 @@ class Videos(r.BaseJobExecutor):
         super().__init__(type)
         self.path = os.path.realpath(os.path.expanduser(path))
         self.video_type = video
-        self.found = set()  # in Index/Browse gefundene Videos, in der nweb-Persistence gespeichert (wenn verfuegbar)
+        self.found = set()  # in Index/Browse gefundene Videos, Tabelle nxrunner__video der nweb-Persistence
         self.found_loaded = False
+        self.found_table_ok = False
 
     # --- Video-Runner -------------------------------------------------------------------------
 
@@ -628,19 +630,31 @@ class Videos(r.BaseJobExecutor):
         except OSError:
             return []
 
-    # --- Gefundene Videos (nweb-Persistence, system__setting) ---------------------------------
+    # --- Gefundene Videos (eigene Tabelle in der nweb-Persistence, wenn verfuegbar) -----------
+
+    FOUND_TABLE = 'nxrunner__video'
 
     def found_store(self):
-        """ lokale nweb-Persistence mit setting/set_setting oder None """
+        """ lokale nweb-Persistence (nweb.NWeb mit dml/select) oder None, legt die Tabelle einmalig an """
         root = self.getRoot()
         nw = getattr(root, 'nweb', None) if root is not None else None
-        return nw if nw is not None and hasattr(nw, 'set_setting') and hasattr(nw, 'setting') else None
-
-    def found_setting_key(self) -> str:
-        return f'nxrunner.{self.type}.found'
+        if nw is None or not hasattr(nw, 'dml') or not hasattr(nw, 'select'):
+            return None
+        if not self.found_table_ok:
+            try:
+                nw.dml(f"""CREATE TABLE IF NOT EXISTS {self.FOUND_TABLE} (
+                    runner varchar(100) NOT NULL,
+                    path varchar(1000) NOT NULL,
+                    found INTEGER DEFAULT NULL
+                )""")
+                self.found_table_ok = True
+            except Exception as e:
+                self.error(f'Tabelle {self.FOUND_TABLE} nicht angelegt: {e}')
+                return None
+        return nw
 
     def load_found(self):
-        """ gespeicherte Liste einmalig laden (nur wenn sie zum selben Hauptverzeichnis gehoert) """
+        """ gespeicherte Pfade dieses Runners einmalig laden, nur Videos innerhalb von path """
         if self.found_loaded:
             return
         nw = self.found_store()
@@ -648,38 +662,42 @@ class Videos(r.BaseJobExecutor):
             return
         self.found_loaded = True
         try:
-            value = json.loads(nw.setting(self.found_setting_key(), '{}') or '{}')
+            rows = nw.select(f"SELECT path FROM {self.FOUND_TABLE} WHERE runner = ?", [self.type])
         except Exception as e:
             self.error('Gefundene Videos nicht geladen: ' + str(e))
             return
-        if isinstance(value, dict) and value.get('path') == self.path:
-            self.found.update(os.path.join(self.path, rel) for rel in value.get('videos', []))
+        root = self.path.rstrip(os.sep) + os.sep
+        self.found.update(f for f in (os.path.realpath(str(row[0])) for row in rows) if f.startswith(root))
 
-    def save_found(self):
+    def store_found(self, added=(), removed=()):
+        """ neue Pfade einfuegen, geloeschte entfernen """
         nw = self.found_store()
         if nw is None:
             return
-        value = {'path': self.path, 'videos': sorted(self.rel(f) for f in self.found)}
         try:
-            nw.set_setting(self.found_setting_key(), json.dumps(value))
+            for f in removed:
+                nw.dml(f"DELETE FROM {self.FOUND_TABLE} WHERE runner = ? AND path = ?", [self.type, f])
+            for f in added:
+                nw.dml(f"INSERT INTO {self.FOUND_TABLE} (runner, path, found) VALUES (?, ?, ?)",
+                       [self.type, f, int(time.time())])
         except Exception as e:
             self.error('Gefundene Videos nicht gespeichert: ' + str(e))
 
     def remember(self, paths):
-        """ merkt sich gefundene Videos fuer die Seite Videos, speichert nur bei Aenderungen """
+        """ merkt sich gefundene Videos fuer die Seite Videos, speichert nur neue """
         self.load_found()
-        paths = {os.path.realpath(f) for f in paths}
-        if not paths <= self.found:
-            self.found.update(paths)
-            self.save_found()
+        added = {os.path.realpath(f) for f in paths} - self.found
+        if added:
+            self.found.update(added)
+            self.store_found(added=sorted(added))
 
     def found_videos(self) -> list:
         """ gemerkte Videos, die es noch gibt (geloeschte fallen heraus) """
         self.load_found()
-        existing = {f for f in self.found if os.path.isfile(f)}
-        if existing != self.found:
-            self.found = existing
-            self.save_found()
+        removed = {f for f in self.found if not os.path.isfile(f)}
+        if removed:
+            self.found -= removed
+            self.store_found(removed=sorted(removed))
         return list(self.found)
 
     @op("In Index/Browse gefundene Videos (Pfade relativ zu path)", result={'success': 'bool', 'videos': 'list'})
