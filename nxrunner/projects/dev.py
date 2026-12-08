@@ -96,7 +96,7 @@ class Projects(r.BaseJobExecutor):
     def create_project(self, name: str) -> 'ProjectDir':
         path = self.args.get('repos', {}).get(name, name)
         if os.path.isfile(path + '/platformio.ini'):
-            from nxbot.esp import PioProject
+            from nxbot.esp.pio import PioProject
             runner = PioProject(path)
         elif (os.path.isfile(path + '/setup.py') or os.path.isfile(path + '/pyproject.toml')) and os.path.isdir(path + '/.git'):
             runner = PythonRepo(path)

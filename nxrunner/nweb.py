@@ -134,7 +134,7 @@ class NWebDir(r.BaseJobExecutor):
         self.define_sig(d.PStr('op', 'sync_deleted')).r(success='bool', message='str', marked='list',
                                                          unmatched='list', skipped='list')
         self.show_del = show_del
-        self.c = NWebClient(instance)
+        self.c = NWebClient(instance, args=u.Args())
         if group is not None:
             self.g = self.c.group(group)
         self.path = path
