@@ -28,7 +28,7 @@ from nwebclient import dev
 from nxrunner.db.nwebtable import root_nweb
 from nxrunner.projects import metrics as pm
 from nxrunner.projects.metrics import view as mv
-from nxrunner.projects.metrics.backfill import Backfill, missing_months
+from nxrunner.projects.metrics.backfill import ALL_MONTHS, Backfill, missing_months
 from nxrunner.projects.metrics.history import SOURCE_LIVE, MetricsHistory, month_of
 from nxrunner.projects.metrics import history_view
 from nxrunner.projects.metrics.history_view import HistoryView
@@ -1304,7 +1304,8 @@ class ProjectDir(r.BaseJobExecutor):
         return {'success': True, 'items': history.rows()}
 
     @op("Fehlende Monate des Metrik-Verlaufs aus der git-Historie ermitteln (letzter Commit vor Monatsende), "
-        "geprueft werden die months Monate vor dem aktuellen; laeuft im Hintergrund",
+        "geprueft werden die months Monate vor dem aktuellen, months=-1: alle seit dem ersten Commit; "
+        "laeuft im Hintergrund",
         result={'success': 'bool', 'status': 'dict'})
     def metrics_backfill(self, months: int = 12):
         history = self.metrics_history_store()
@@ -1313,7 +1314,9 @@ class ProjectDir(r.BaseJobExecutor):
         running = getattr(self, '_backfill', None)
         if running is not None and running.status['running']:
             return self.fail('Ermittlung laeuft bereits', status=running.status)
-        missing = missing_months(history, self.path, max(1, min(240, int(months))))
+        months = int(months)
+        count = ALL_MONTHS if months < 0 else max(1, min(240, months))
+        missing = missing_months(history, self.path, count)
         self._backfill = Backfill(self.path, history, self.accept_metrics_path, missing).start()
         return self.success(f'{len(missing)} fehlende Monate werden ermittelt', status=self._backfill.status)
 

@@ -409,6 +409,12 @@ class MetricsHistoryTest(unittest.TestCase):
         self.runner._backfill.thread.join(60)
         self.assertEqual([], self.runner._backfill.status['saved'])
 
+    def test_backfill_all_months(self):
+        res = self.runner.metrics_backfill(months='-1')  # aus dem Eingabefeld kommt ein String
+        self.assertTrue(res['success'])
+        self.runner._backfill.thread.join(60)
+        self.assertEqual(self.months, self.runner._backfill.status['saved'])  # ab dem Monat des 1. Commits
+
     def test_pages(self):
         self.runner.code_metrics()
         p = base.Page(owner=self.runner)
