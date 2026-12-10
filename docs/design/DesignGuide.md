@@ -213,7 +213,7 @@ p.div('<span class="chip active">alle</span> <span class="chip">system</span> '
 ```python
 p.div("Inhalt des Runners")
 p('<ul class="nx_menu">' + ''.join(f'<li><a href="#" title="{t}">{t}</a></li>'
-                                   for t in ["StdOut", "Events", "Vars", "Help", "Run", "Sigs"]) + '</ul>')
+                                   for t in ["StdOut", "Events", "Vars", "Help", "OpenAPI", "Sigs", "Buttons"]) + '</ul>')
 ```
 
 ![Runner-Menü (nx_menu)](img/menu.png)

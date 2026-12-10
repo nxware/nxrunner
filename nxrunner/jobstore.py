@@ -358,9 +358,9 @@ class NWebJobRunner(r.BaseJobExecutor, JobStoreMixin):
         self.define_sig(d.PStr('op', 'result'), d.PStr('guid'), d.PInt('delete', 1))
         if nwebclient is None:
             self.debug("Reading from nweb.json")
-            nwebclient = NWebClient(args.get('job_nweb', None))
+            nwebclient = NWebClient(args.get('job_nweb', None), args=args)
         elif isinstance(nwebclient, str):
-            nwebclient = NWebClient(nwebclient)
+            nwebclient = NWebClient(nwebclient, args=args)
         self.nweb = nwebclient
         self.group_upload = None
         if group is None:

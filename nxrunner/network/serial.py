@@ -556,6 +556,7 @@ class InternetSharing:
     nat_backend = None  # iptables oder nft
     forward_before = None  # ip_forward vor dem Start
     nft_table = NFT_TABLE
+    active = set()  # Runner (id), die gerade teilen: ip_forward erst zuruecksetzen, wenn keiner mehr teilt
 
     @property
     def share_src(self):
@@ -602,6 +603,7 @@ class InternetSharing:
         else:
             raise RuntimeError("Weder iptables noch nft gefunden: sudo apt install nftables (oder iptables)")
         self.nat_wan = wan
+        InternetSharing.active.add(id(self))
 
     def enable_iptables(self, wan):
         for rule in self.nat_rules(wan):
@@ -625,7 +627,9 @@ class InternetSharing:
                 while self.iptables(rule, '-C')[0] and self.iptables(rule, '-D')[0]:
                     pass
         self.nat_wan = None
-        if self.forward_before == '0':
+        InternetSharing.active.discard(id(self))
+        # nur zuruecksetzen, wenn kein anderer Runner (z.B. network_serial und network_rs485) noch teilt
+        if self.forward_before == '0' and not InternetSharing.active:
             self.cmd.run('sysctl', '-w', 'net.ipv4.ip_forward=0')
         self.forward_before = None
 
