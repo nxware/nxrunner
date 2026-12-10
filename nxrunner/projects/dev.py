@@ -25,8 +25,13 @@ from nwebclient import base as b
 from nwebclient import web as w
 from nwebclient import dev
 
+from nxrunner.db.nwebtable import root_nweb
 from nxrunner.projects import metrics as pm
 from nxrunner.projects.metrics import view as mv
+from nxrunner.projects.metrics.backfill import Backfill, missing_months
+from nxrunner.projects.metrics.history import SOURCE_LIVE, MetricsHistory, month_of
+from nxrunner.projects.metrics import history_view
+from nxrunner.projects.metrics.history_view import HistoryView
 
 
 SOURCE_EXTS = ['java', 'py', 'html', 'css', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'php', 'rt', 'kt',
@@ -133,7 +138,27 @@ class Projects(r.BaseJobExecutor):
               ("Search", self.link(self.part_search), "Suche nach Dateinamen oder Inhalten"),
               ("Graph", self.link(self.part_graph), "Abhaengigkeiten zwischen den Projekten"),
               ("CodeServer", self.link(self.part_codeserver), "VS Code im Browser mit allen Projekten im Workspace"),
+              ("Metrics", self.link(self.part_metrics), "Gespeicherte Code-Metriken aller Projekte (jüngster Monat)"),
               active=active)
+
+    def part_metrics(self, p: base.Page, params={}):
+        """ juengster gespeicherter Metrik-Stand je Projekt aus der Tabelle project_metrics """
+        self.nav(p, "Metrics")
+        nw = root_nweb(self)
+        if nw is None:
+            p.div("Keine nweb-Persistence verfügbar (Arg DB setzen).")
+            return
+        p.div("Je Projekt der jüngste gespeicherte Monat. Gespeichert wird beim Öffnen der Metriken eines Projekts, "
+              "der Verlauf eines Projekts steht dort unter „Verlauf“.", style='font-size: 0.85em; opacity: 0.8;')
+        cols = [w.Grid.col('project', "Projekt", html=True,
+                           value=lambda r: w.a(w.s(r['project']), self.link('project', name=r['project']),
+                                              hint="Projekt öffnen bzw. laden")),
+                w.Grid.col('month', "Monat"),
+                w.Grid.col('source', "Quelle", html=True, value=HistoryView.source_badge)]
+        for key, title, spec, _ in history_view.METRICS:
+            cols.append(w.Grid.col(key, title, value=lambda r, k=key, s=spec: history_view.fmt(r['summary'].get(k), s),
+                                   sort=lambda r, k=key: r['summary'].get(k) or 0))
+        p.grid(MetricsHistory.latest_all(nw), cols, params, search=True, empty="Noch keine gespeicherten Metriken")
 
     def part_index(self, p: base.Page, params={}):
         repos = self.args.get('repos', {})
@@ -1247,7 +1272,56 @@ class ProjectDir(r.BaseJobExecutor):
             return cached[1]
         m = pm.analyze_dir(self.path, self.source_files())
         self._metrics_cache = (time.time(), m)
+        self.store_monthly_metrics(m)
         return m
+
+    # --- Verlauf der Metriken (nweb-Persistence, Tabelle project_metrics) ---
+
+    def metrics_history_store(self) -> Optional[MetricsHistory]:
+        """ Verlauf dieses Projekts oder None ohne nweb-Persistence """
+        nw = root_nweb(self)
+        return MetricsHistory(nw, self.type) if nw is not None else None
+
+    def store_monthly_metrics(self, m: pm.ProjectMetrics):
+        """ hoechstens einen Eintrag je Monat speichern (der erste berechnete Stand des Monats) """
+        try:
+            history = self.metrics_history_store()
+            if history is not None:
+                history.save_if_missing(month_of(), m.summary(), SOURCE_LIVE, path=self.path)
+        except Exception as e:
+            self.error(f"Metriken nicht gespeichert: {e}")
+
+    def accept_metrics_path(self, rel_path: str) -> bool:
+        """ Filter fuer Dateien aus der git-Historie: Quelltext und nicht durch exclude_filter ausgeschlossen """
+        return is_source_file(rel_path) and not self.is_excluded(rel_path)
+
+    @op("Verlauf der Code-Metriken je Monat aus der nweb-Persistence (Tabelle project_metrics)",
+        result={'success': 'bool', 'items': 'list'})
+    def metrics_history(self):
+        history = self.metrics_history_store()
+        if history is None:
+            return self.fail('Keine nweb-Persistence (Arg DB setzen)')
+        return {'success': True, 'items': history.rows()}
+
+    @op("Fehlende Monate des Metrik-Verlaufs aus der git-Historie ermitteln (letzter Commit vor Monatsende), "
+        "geprueft werden die months Monate vor dem aktuellen; laeuft im Hintergrund",
+        result={'success': 'bool', 'status': 'dict'})
+    def metrics_backfill(self, months: int = 12):
+        history = self.metrics_history_store()
+        if history is None:
+            return self.fail('Keine nweb-Persistence (Arg DB setzen)')
+        running = getattr(self, '_backfill', None)
+        if running is not None and running.status['running']:
+            return self.fail('Ermittlung laeuft bereits', status=running.status)
+        missing = missing_months(history, self.path, max(1, min(240, int(months))))
+        self._backfill = Backfill(self.path, history, self.accept_metrics_path, missing).start()
+        return self.success(f'{len(missing)} fehlende Monate werden ermittelt', status=self._backfill.status)
+
+    def part_metrics_history(self, p: base.Page, params={}):
+        history = self.metrics_history_store()
+        backfill = getattr(self, '_backfill', None)
+        HistoryView(self, params).render(p, history.rows() if history is not None else None,
+                                         backfill.status if backfill is not None else None)
 
     @op("Code-Metriken des Projekts oder eines Unterverzeichnisses: Zeilen je Sprache, Klassen, Funktionen, "
         "Komplexitaet, Parameter, Schachtelung, Duplikate, Test-Anteil, Hotspots; "

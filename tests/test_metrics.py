@@ -4,12 +4,16 @@ Unittests fuer nxrunner.projects.metrics und ProjectDir.part_metrics
     python -m unittest tests.test_metrics
 """
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 
 from nwebclient import base
 from nxrunner.projects import metrics as pm
-from nxrunner.projects.dev import ProjectDir
+from nxrunner.projects.dev import ProjectDir, Projects
+from nxrunner.projects.metrics.history import month_of, previous_months
+from tests.test_fs import FakeNWeb
 
 PY_SRC = '''"""
 Doc
@@ -346,6 +350,83 @@ class ProjectDirMetricsTest(unittest.TestCase):
         m1 = self.runner.code_metrics()
         self.assertIs(m1, self.runner.code_metrics())
         self.assertIsNot(m1, self.runner.code_metrics(refresh=True))
+
+
+def git(path: str, *args: str, date: str = None):
+    env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid',
+               GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.invalid')
+    if date:
+        env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+    subprocess.run(['git', *args], cwd=path, env=env, check=True, capture_output=True)
+
+
+@unittest.skipIf(shutil.which('git') is None, 'git nicht installiert')
+class MetricsHistoryTest(unittest.TestCase):
+    """ Verlauf in der (SQLite-)Persistence und Nachtragen aus der git-Historie """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = self.tmp.name.replace('\\', '/')
+        self.months = previous_months(3)  # die 3 Monate vor dem aktuellen
+        git(self.path, 'init', '-q')
+        self.commit('a.py', 'def f(a):\n    return a\n', self.months[0])
+        self.commit('b.py', 'def g(a, b):\n    if a:\n        return b\n', self.months[2])
+        self.runner = ProjectDir(self.path)
+        self.runner.nweb = FakeNWeb()  # ohne Eltern ist der Runner sein eigener Root
+
+    def commit(self, name: str, text: str, month: str):
+        with open(os.path.join(self.path, name), 'w') as f:
+            f.write(text)
+        git(self.path, 'add', name)
+        git(self.path, 'commit', '-q', '-m', name, date=f'{month}-15T12:00:00')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def items(self):
+        return self.runner.metrics_history()['items']
+
+    def test_live_once_per_month(self):
+        self.runner.code_metrics()
+        self.runner.code_metrics(refresh=True)
+        items = self.items()
+        self.assertEqual([(month_of(), 'live')], [(i['month'], i['source']) for i in items])
+        self.assertEqual(2, items[0]['summary']['functions'])
+
+    def test_backfill(self):
+        res = self.runner.metrics_backfill(months=5)
+        self.assertTrue(res['success'])
+        self.runner._backfill.thread.join(60)
+        status = self.runner._backfill.status
+        self.assertEqual(([], self.months), (status['errors'], status['saved']))  # vor dem 1. Commit: nichts
+        by_month = {i['month']: i for i in self.items()}
+        self.assertEqual(1, by_month[self.months[0]]['summary']['functions'])
+        self.assertEqual(1, by_month[self.months[1]]['summary']['functions'])  # Stand wie im Vormonat
+        self.assertEqual(2, by_month[self.months[2]]['summary']['functions'])
+        self.assertEqual('git', by_month[self.months[2]]['source'])
+        # zweiter Lauf: nichts mehr zu tun
+        self.runner.metrics_backfill(months=5)
+        self.runner._backfill.thread.join(60)
+        self.assertEqual([], self.runner._backfill.status['saved'])
+
+    def test_pages(self):
+        self.runner.code_metrics()
+        p = base.Page(owner=self.runner)
+        self.runner.part_metrics_history(p, {})
+        self.assertIn('Metrik-Verlauf', str(p))
+        projects = Projects({'repos': {}})
+        projects.nweb = self.runner.nweb
+        p = base.Page(owner=projects)
+        projects.part_metrics(p, {})
+        self.assertIn(self.runner.type, str(p))
+
+    def test_without_persistence(self):
+        self.runner.nweb = None
+        self.runner.code_metrics()
+        self.assertFalse(self.runner.metrics_history()['success'])
+        p = base.Page(owner=self.runner)
+        self.runner.part_metrics_history(p, {})
+        self.assertIn('Keine nweb-Persistence', str(p))
 
 
 if __name__ == '__main__':

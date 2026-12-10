@@ -96,8 +96,12 @@ class MetricsView:
             crumbs.append(self.dir_link('/'.join(parts[:i + 1]), part))
         p.div("Verzeichnis: " + ' / '.join(crumbs))
         age = f"berechnet vor {int(time.time() - computed_at)} s · " if computed_at else ''
+        history = ''
+        if hasattr(self.owner, 'part_metrics_history'):
+            history = ' · ' + w.a("Verlauf", self.owner.link(self.owner.part_metrics_history),
+                                  hint="Entwicklung der Metriken je Monat (nweb-Persistence)")
         p.div(age + w.a("Neu berechnen", self.url(self.directory, tab=self.params.get('tab', 'overview'), refresh=1),
-                        hint="Metriken neu berechnen (sonst werden sie einige Minuten zwischengespeichert)"),
+                        hint="Metriken neu berechnen (sonst werden sie einige Minuten zwischengespeichert)") + history,
               style='font-size: 0.85em; opacity: 0.8; margin-bottom: 8px;')
 
     # --- Übersicht ---

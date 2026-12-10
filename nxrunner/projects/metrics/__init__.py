@@ -17,9 +17,11 @@ Module:
   javascript  JavaScript und TypeScript
   php         PHP
   duplicates  duplizierte Code-Bloecke
-  git         Aenderungshaeufigkeit (Commits je Datei) fuer Hotspots
+  git         Aenderungshaeufigkeit (Commits je Datei) fuer Hotspots, Staende frueherer Monate
+  history     Verlauf je Projekt und Monat in der nweb-Persistence (Tabelle project_metrics)
   tree        Kennzahlen je Verzeichnis (Drill-down)
   view        Darstellung als Seite (nwebclient)
+  history_view  Auswertung des Verlaufs
 
 Neue Sprache: Unterklasse von Language bzw. BraceLanguage anlegen und in LANGUAGES eintragen.
 """
@@ -118,6 +120,21 @@ def analyze(files, commits: Optional[Dict[str, int]] = None) -> ProjectMetrics:
             file.commits = (commits or {}).get(rel_path, 0)
         except OSError as e:
             metrics.parse_errors.append(f'{rel_path}: {e}')
+    duplicates.apply()
+    return metrics
+
+
+def analyze_texts(items, commits: Optional[Dict[str, int]] = None) -> ProjectMetrics:
+    """
+    :param items: Iterable von (relativer Pfad, Inhalt als str oder bytes), z.B. aus git.snapshot()
+    """
+    metrics = ProjectMetrics(has_git=commits is not None)
+    duplicates = DuplicateFinder()
+    for rel_path, text in items:
+        if isinstance(text, bytes):
+            text = text.decode('utf-8', errors='replace')
+        file = analyze_file(metrics, rel_path, rel_path, text=text, duplicates=duplicates)
+        file.commits = (commits or {}).get(rel_path, 0)
     duplicates.apply()
     return metrics
 
