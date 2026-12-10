@@ -7,16 +7,17 @@
     DbBrowser('mysql://user:pw@host:3306/db')        # pymysql
     DbBrowser(':nweb:')                              # nweb-Persistence des Root-Runners (Arg DB)
 
-  Seiten: SQL ausfuehren, DB-Objekte (Tabellen, Views, ...), Tabelle mit Struktur und Daten als Grid,
+  Seiten: SQL ausfuehren, DB-Objekte (Tabellen, Views, ...), Schema als ER-Diagramm (Mermaid), Tabelle mit Struktur und Daten als Grid,
   Datensaetze anlegen, bearbeiten und loeschen.
 
-  Ops (siehe @op): sql, objects, structure, rows, insert_row, update_row, delete_row
+  Ops (siehe @op): sql, objects, structure, schema, rows, insert_row, update_row, delete_row
 
   Datensaetze werden ueber den Primaerschluessel adressiert, bei SQLite ohne Primaerschluessel ueber rowid,
   sonst ueber alle Spalten. Trifft ein update/delete mehr als einen Datensatz, wird zurueckgerollt.
   In Formularen steht der Wert \\N fuer NULL.
 """
 import json
+import re
 import sys
 import urllib.parse
 
@@ -153,6 +154,23 @@ class Dialect:
         return dict(name=row[0], type=row[1], notnull=str(row[2]).upper() == 'NO', default=row[3],
                     pk=bool(row[4]))
 
+    def foreign_keys_sql(self, table: str = None):
+        """ :return: (sql, params), Zeilen (tabelle, spalte, ref_tabelle, ref_spalte); SQLite je Tabelle """
+        if self.name == 'sqlite':
+            return f"SELECT {self.param(0)}, \"from\", \"table\", \"to\" FROM pragma_foreign_key_list({self.param(1)})", \
+                [table, table]
+        if self.name == 'mysql':
+            return ("SELECT table_name, column_name, referenced_table_name, referenced_column_name "
+                    "FROM information_schema.key_column_usage "
+                    "WHERE table_schema = DATABASE() AND referenced_table_name IS NOT NULL"), []
+        return ("SELECT kcu.table_name, kcu.column_name, ccu.table_name, ccu.column_name "
+                "FROM information_schema.table_constraints tc "
+                "JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name "
+                " AND tc.table_schema = kcu.table_schema "
+                "JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name = tc.constraint_name "
+                " AND ccu.table_schema = tc.table_schema "
+                "WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = current_schema()"), []
+
     def normalize_type(self, value: str) -> str:
         v = str(value).lower()
         return {'base table': 'table', 'view': 'view'}.get(v, v)
@@ -268,6 +286,50 @@ class DbBrowser(r.BaseJobExecutor):
         cols, rows, _ = self.query(sql)
         return cols, rows
 
+    def foreign_keys(self) -> list:
+        """ Fremdschluessel aller Tabellen: [dict(table, column, ref_table, ref_column)] """
+        if self.dialect.name == 'sqlite':
+            rows = []
+            for o in self.list_objects():
+                if o['type'] == 'table':
+                    rows += self.query(*self.dialect.foreign_keys_sql(o['name']))[1]
+        else:
+            _, rows, _ = self.query(*self.dialect.foreign_keys_sql())
+        return [dict(table=r[0], column=r[1], ref_table=r[2], ref_column=r[3]) for r in rows]
+
+    def load_schema(self) -> dict:
+        """ :return: dict(tables={name: dict(type, columns)}, foreign_keys=[...]) """
+        tables = {}
+        for o in self.list_objects():
+            if o['type'] in ('table', 'view'):
+                tables[o['name']] = dict(type=o['type'], columns=self.get_structure(o['name']))
+        return dict(tables=tables, foreign_keys=self.foreign_keys())
+
+    @staticmethod
+    def mermaid_ident(name) -> str:
+        """ Bezeichner fuer Mermaid (nur Buchstaben, Ziffern und _) """
+        res = re.sub(r'[^A-Za-z0-9_]', '_', str(name or '')) or '_'
+        return res if res[0].isalpha() else 'x' + res
+
+    def schema_mermaid(self, schema: dict) -> str:
+        """
+          Schema-Diagramm aus load_schema() als Mermaid classDiagram
+          (erDiagram erst ab mermaid 8.4, /static/libs/mermaid.js ist 8.2.3)
+        """
+        lines = ['classDiagram']
+        fk_cols = {(fk['table'], fk['column']) for fk in schema['foreign_keys']}
+        for name, t in schema['tables'].items():
+            lines.append(f'  class {self.mermaid_ident(name)} {{')
+            for c in t['columns']:
+                keys = ' '.join(k for k, on in (('PK', c['pk']), ('FK', (name, c['name']) in fk_cols)) if on)
+                col = f"{self.mermaid_ident(c['name'])} : {self.mermaid_ident(c['type'] or 'any')}"
+                lines.append(f"    {col} {keys}".rstrip())
+            lines.append('  }')
+        for fk in schema['foreign_keys']:
+            ref, table = self.mermaid_ident(fk['ref_table']), self.mermaid_ident(fk['table'])
+            lines.append(f"  {ref} <-- {table} : {self.mermaid_ident(fk['column'])}")
+        return '\n'.join(lines)
+
     def count_rows(self, table: str) -> int:
         _, rows, _ = self.query(f"SELECT COUNT(*) FROM {self.dialect.quote(self.check_table(table))}")
         return int(rows[0][0])
@@ -366,6 +428,15 @@ class DbBrowser(r.BaseJobExecutor):
         except Exception as e:
             return self.fail(str(e))
 
+    @op("DB-Schema: Tabellen/Views mit Spalten, Fremdschluessel und Mermaid-ER-Diagramm",
+        result={'success': 'bool', 'message': 'str', 'tables': 'dict', 'foreign_keys': 'list', 'mermaid': 'str'})
+    def schema(self):
+        try:
+            schema = self.load_schema()
+            return self.success(mermaid=self.schema_mermaid(schema), **schema)
+        except Exception as e:
+            return self.fail(str(e))
+
     @op("Datensaetze einer Tabelle", result={'success': 'bool', 'message': 'str', 'columns': 'list', 'rows': 'list'})
     def rows(self, table: str = '', limit: int = 100, offset: int = 0):
         try:
@@ -429,7 +500,14 @@ class DbBrowser(r.BaseJobExecutor):
     def form_value(self, value) -> str:
         return NULL_TOKEN if value is None else str(self.cell(value))
 
+    def nav(self, p: b.Page, active=None):
+        """ obere Navigation, active = Titel der aktuellen Seite """
+        p.nav(("Objekte", self.link(self.part_index), "SQL ausfuehren und DB-Objekte auflisten"),
+              ("Schema", self.link(self.part_schema), "ER-Diagramm der Tabellen mit Fremdschluesseln"),
+              active=active)
+
     def part_index(self, p: b.Page, params={}):
+        self.nav(p, "Objekte")
         with p.section(h="SQL"):
             self.ui_sql_form(p, params.get('sql', ''))
             if params.get('sql'):
@@ -481,7 +559,40 @@ class DbBrowser(r.BaseJobExecutor):
                          w.Grid.col('type', title="Typ"), w.Grid.col('parent', title="Tabelle/Schema")],
                empty="Keine Objekte")
 
+    def part_schema(self, p: b.Page, params={}):
+        self.nav(p, "Schema")
+        try:
+            schema = self.load_schema()
+        except Exception as e:
+            p.div("Error: " + w.escape(str(e)), _class='error')
+            return
+        with p.section(h="Schema"):
+            if schema['tables']:
+                self.ui_zoom_mermaid(p, self.schema_mermaid(schema))
+            else:
+                p.div("Keine Tabellen")
+        with p.section(h="Fremdschluessel"):
+            def table_link(name):
+                return w.a(w.escape(name), self.link(self.part_table, table=name), hint="Tabelle anzeigen")
+            p.grid(schema['foreign_keys'],
+                   [w.Grid.col('table', title="Tabelle", html=True, value=lambda r: table_link(r['table'])),
+                    w.Grid.col('column', title="Spalte"),
+                    w.Grid.col('ref_table', title="Referenziert", html=True, value=lambda r: table_link(r['ref_table'])),
+                    w.Grid.col('ref_column', title="Ref.-Spalte")],
+                   empty="Keine Fremdschluessel")
+
+    ZOOM_JS = '/static/js/hpcc/wc-layout.js'
+
+    def ui_zoom_mermaid(self, p: b.Page, content: str):
+        """ Mermaid-Diagramm in <hpcc-zoom> (aus /static/js/hpcc/wc-layout.js): Mausrad zoomt, Ziehen verschiebt """
+        p.script(self.ZOOM_JS)
+        p('<hpcc-zoom x="0" y="0" scale="1" style="display: block; width: 100%; height: 70vh;'
+          ' border: 1px solid rgba(128,128,128,.45);" title="Mausrad: Zoomen, Ziehen: Verschieben">')
+        p.mermaid(w.escape(content))
+        p('</hpcc-zoom>')
+
     def part_table(self, p: b.Page, params={}):
+        self.nav(p)
         table = params.get('table', '')
         try:
             structure = self.get_structure(table)
@@ -489,7 +600,6 @@ class DbBrowser(r.BaseJobExecutor):
             p.div("Error: " + w.escape(str(e)), _class='error')
             return
         p.h2(f"Tabelle: {w.escape(table)}")
-        p(w.a("Zurueck", self.link(self.part_index), hint="Zur Objektliste"))
         with p.section(h="Struktur"):
             p.grid(structure, ['name', 'type', 'notnull', 'default', 'pk'])
         with p.section(h="Daten"):
@@ -545,6 +655,7 @@ class DbBrowser(r.BaseJobExecutor):
 
     def part_edit(self, p: b.Page, params={}):
         """ Ohne key: neuen Datensatz anlegen """
+        self.nav(p)
         table = params.get('table', '')
         key = u.load_to_dict(params.get('key')) if params.get('key') else None
         try:

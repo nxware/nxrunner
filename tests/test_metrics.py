@@ -12,7 +12,8 @@ import unittest
 from nwebclient import base
 from nxrunner.projects import metrics as pm
 from nxrunner.projects.dev import ProjectDir, Projects
-from nxrunner.projects.metrics.history import month_of, previous_months
+from nxrunner.projects.metrics.history import MetricsHistory, month_of, previous_months
+from nxrunner.projects.metrics.history_view import total_rows
 from tests.test_fs import FakeNWeb
 
 PY_SRC = '''"""
@@ -425,6 +426,22 @@ class MetricsHistoryTest(unittest.TestCase):
         p = base.Page(owner=projects)
         projects.part_metrics(p, {})
         self.assertIn(self.runner.type, str(p))
+
+    def test_total_loc(self):
+        nw = self.runner.nweb
+        a, b = MetricsHistory(nw, 'a'), MetricsHistory(nw, 'b')
+        a.save('2026-01', {'code': 100}, 'live')
+        a.save('2026-03', {'code': 150}, 'live')
+        b.save('2026-02', {'code': 10}, 'git')
+        totals = total_rows(MetricsHistory.all_rows(nw), 'code')
+        self.assertEqual([('2026-01', 100), ('2026-02', 110), ('2026-03', 160)],
+                         [(t['month'], t['summary']['code']) for t in totals])
+        self.assertEqual(['live', 'git', 'git'], [t['source'] for t in totals])  # 03: b fortgeschrieben
+        self.assertEqual('2 Projekte, 1 fortgeschrieben', totals[2]['note'])
+        p = base.Page(owner=Projects({'repos': {}}))
+        Projects.part_metrics_total(p, nw)
+        self.assertIn('<svg', str(p))
+        self.assertIn('2 Projekte, 1 fortgeschrieben', str(p))
 
     def test_without_persistence(self):
         self.runner.nweb = None

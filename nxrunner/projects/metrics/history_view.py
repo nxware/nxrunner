@@ -11,7 +11,7 @@ from typing import List, Optional
 from nwebclient import base
 from nwebclient import web as w
 
-from nxrunner.projects.metrics.history import SOURCE_LIVE
+from nxrunner.projects.metrics.history import SOURCE_LIVE, months_between
 from nxrunner.projects.metrics.view import pct
 
 Grid = w.Grid
@@ -42,7 +42,9 @@ def fmt(value, spec: str) -> str:
 
 
 def values(rows: List[dict], key: str) -> list:
-    return [(r['month'], r['summary'].get(key), r['source']) for r in rows if r['summary'].get(key) is not None]
+    """ (Monat, Wert, Quelle, Hinweis fuer den Tooltip) """
+    return [(r['month'], r['summary'].get(key), r['source'], r.get('note', ''))
+            for r in rows if r['summary'].get(key) is not None]
 
 
 def chart(rows: List[dict], key: str, title: str, spec: str, width=300, height=90) -> str:
@@ -50,18 +52,18 @@ def chart(rows: List[dict], key: str, title: str, spec: str, width=300, height=9
     pts = values(rows, key)
     if len(pts) < 2:
         return ''
-    lo, hi = min(v for _, v, _ in pts), max(v for _, v, _ in pts)
+    lo, hi = min(p[1] for p in pts), max(p[1] for p in pts)
     span = (hi - lo) or 1
     pad, top = 6, 18
 
     def xy(i, v):
         return pad + i * (width - 2 * pad) / (len(pts) - 1), top + (1 - (v - lo) / span) * (height - top - pad - 12)
-    coords = [xy(i, v) for i, (_, v, _) in enumerate(pts)]
+    coords = [xy(i, p[1]) for i, p in enumerate(pts)]
     line = ' '.join(f'{x:.1f},{y:.1f}' for x, y in coords)
     dots = ''.join(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" stroke="#4a90d9" stroke-width="1.5" '
                    f'fill="{"#4a90d9" if src == SOURCE_LIVE else "white"}"><title>{w.s(m)}: {w.s(fmt(v, spec))}'
-                   f'{" (git)" if src != SOURCE_LIVE else ""}</title></circle>'
-                   for (x, y), (m, v, src) in zip(coords, pts))
+                   f'{" (git)" if src != SOURCE_LIVE else ""}{" – " + w.s(note) if note else ""}</title></circle>'
+                   for (x, y), (m, v, src, note) in zip(coords, pts))
     return (f'<svg width="{width}" height="{height}" style="margin: 4px 12px 8px 0; font: 11px sans-serif;">'
             f'<text x="{pad}" y="12" font-weight="bold" fill="currentColor">{w.s(title)}</text>'
             f'<text x="{width - pad}" y="12" text-anchor="end" fill="currentColor" opacity=".7">'
@@ -70,6 +72,33 @@ def chart(rows: List[dict], key: str, title: str, spec: str, width=300, height=9
             f'<text x="{pad}" y="{height - 1}" fill="currentColor" opacity=".7">{w.s(pts[0][0])}</text>'
             f'<text x="{width - pad}" y="{height - 1}" text-anchor="end" fill="currentColor" opacity=".7">'
             f'{w.s(pts[-1][0])}</text></svg>')
+
+
+def total_rows(rows: List[dict], key: str = 'code') -> List[dict]:
+    """
+    Summe von key ueber alle Projekte je Monat (Zeilen aus MetricsHistory.all_rows()). Fehlt einem Projekt ein
+    Monat, zaehlt sein letzter bekannter Stand (fortgeschrieben); vor seinem ersten Eintrag zaehlt es nicht.
+    Quelle der Summe: live nur, wenn alle beteiligten Werte in diesem Monat live gemessen wurden.
+    """
+    if not rows:
+        return []
+    by_project = {}
+    for r in rows:
+        if r['summary'].get(key) is not None:
+            by_project.setdefault(r['project'], {})[r['month']] = r
+    months = months_between(min(r['month'] for r in rows), max(r['month'] for r in rows))
+    res, last = [], {}
+    for month in months:
+        exact = 0
+        for project, entries in by_project.items():
+            if month in entries:
+                last[project] = entries[month]
+                exact += 1
+        total = sum(r['summary'][key] for r in last.values())
+        live = exact == len(last) and all(r['source'] == SOURCE_LIVE for r in last.values())
+        note = f"{len(last)} Projekte" + (f", {len(last) - exact} fortgeschrieben" if exact < len(last) else '')
+        res.append(dict(month=month, summary={key: total}, source=SOURCE_LIVE if live else 'git', note=note))
+    return res
 
 
 def delta(prev, cur, spec: str, better_up: Optional[bool]) -> str:

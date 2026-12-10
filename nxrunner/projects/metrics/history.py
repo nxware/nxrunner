@@ -100,6 +100,14 @@ class MetricsHistory:
         return [row_dict(self.project, *r) for r in rows]
 
     @staticmethod
+    def all_rows(nw) -> List[dict]:
+        """ alle Eintraege aller Projekte, nach Monat und Projekt sortiert """
+        MetricsHistory(nw, '')
+        rows = nw.select(f"SELECT project, month, source, commit_hash, commit_date, created, data FROM {TABLE} "
+                         "ORDER BY month, project")
+        return [row_dict(*r) for r in rows]
+
+    @staticmethod
     def latest_all(nw) -> List[dict]:
         """ juengster Eintrag je Projekt (fuer die Projekt-Uebersicht) """
         MetricsHistory(nw, '')

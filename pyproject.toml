@@ -33,7 +33,7 @@ include = [ "nxrunner/**/*.py", "nxrunner/resources/*" ]
 
 [project.entry-points.nweb_runner]
 mongo = "nxrunner.db.mongo:MongoDB"
-dbbrowser = "nxrunner.db.browser.DbBrowser"
+dbbrowser = "nxrunner.db.browser:DbBrowser"
 smb = "nxrunner.fs:Smb"
 browse = "nxrunner.fs:Browse"
 pihole_api = "nxrunner.apis:PiHoleApi"

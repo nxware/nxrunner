@@ -148,6 +148,7 @@ class Projects(r.BaseJobExecutor):
         if nw is None:
             p.div("Keine nweb-Persistence verfügbar (Arg DB setzen).")
             return
+        self.part_metrics_total(p, nw)
         p.div("Je Projekt der jüngste gespeicherte Monat. Gespeichert wird beim Öffnen der Metriken eines Projekts, "
               "der Verlauf eines Projekts steht dort unter „Verlauf“.", style='font-size: 0.85em; opacity: 0.8;')
         cols = [w.Grid.col('project', "Projekt", html=True,
@@ -159,6 +160,20 @@ class Projects(r.BaseJobExecutor):
             cols.append(w.Grid.col(key, title, value=lambda r, k=key, s=spec: history_view.fmt(r['summary'].get(k), s),
                                    sort=lambda r, k=key: r['summary'].get(k) or 0))
         p.grid(MetricsHistory.latest_all(nw), cols, params, search=True, empty="Noch keine gespeicherten Metriken")
+
+    @staticmethod
+    def part_metrics_total(p: base.Page, nw):
+        """ Diagramm: Lines of Code aller Projekte summiert je Monat """
+        totals = history_view.total_rows(MetricsHistory.all_rows(nw), 'code')
+        with p.section(h="Lines of Code gesamt"):
+            svg = history_view.chart(totals, 'code', "Summe aller Projekte", '{:,.0f}', width=720, height=200)
+            if not svg:
+                p.div("Für ein Diagramm werden Einträge aus mindestens zwei Monaten benötigt.")
+                return
+            p(svg)
+            p.div("Fehlt einem Projekt ein Monat, zählt sein letzter bekannter Stand. Hohle Punkte: Monat enthält "
+                  "Werte aus git oder fortgeschriebene Werte, Details im Tooltip.",
+                  style='font-size: 0.85em; opacity: 0.8;')
 
     def part_index(self, p: base.Page, params={}):
         repos = self.args.get('repos', {})

@@ -17,6 +17,7 @@ def create_db():
     conn.executescript("""
         CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER);
         CREATE TABLE tag (label TEXT);
+        CREATE TABLE pet (id INTEGER PRIMARY KEY, owner_id INTEGER REFERENCES person(id), name TEXT);
         CREATE VIEW adults AS SELECT * FROM person WHERE age >= 18;
         CREATE INDEX ix_person_name ON person(name);
         INSERT INTO person (name, age) VALUES ('Anna', 30), ('Bob', 12), ('Cem', NULL);
@@ -95,8 +96,24 @@ class DbBrowserTest(unittest.TestCase):
         self.assertTrue(res['success'], res)
         self.assertEqual(self.db.count_rows('person'), 4)
 
+    def test_schema(self):
+        res = self.db.execute(dict(op='schema'))
+        self.assertTrue(res['success'], res)
+        self.assertIn('pet', res['tables'])
+        self.assertEqual(res['foreign_keys'], [dict(table='pet', column='owner_id', ref_table='person', ref_column='id')])
+        self.assertTrue(res['mermaid'].startswith('classDiagram'))
+        self.assertIn('person <-- pet : owner_id', res['mermaid'])
+        self.assertIn('owner_id : INTEGER FK', res['mermaid'])
+        self.assertIn('id : INTEGER PK', res['mermaid'])
+
+    def test_mermaid_ident(self):
+        self.assertEqual(DbBrowser.mermaid_ident('my table'), 'my_table')
+        self.assertEqual(DbBrowser.mermaid_ident('1x'), 'x1x')
+        self.assertEqual(DbBrowser.mermaid_ident('VARCHAR(20)'), 'VARCHAR_20_')
+
     def test_pages_render(self):
         for part, params in [(self.db.part_index, {'sql': 'SELECT * FROM person'}),
+                             (self.db.part_schema, {}),
                              (self.db.part_table, {'table': 'person'}),
                              (self.db.part_table, {'table': 'tag'}),
                              (self.db.part_table, {'table': 'adults'}),
