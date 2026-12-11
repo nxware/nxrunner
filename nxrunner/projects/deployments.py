@@ -41,7 +41,6 @@ import html
 import json
 import posixpath
 import shlex
-import socket
 import subprocess
 import threading
 import time
@@ -212,10 +211,11 @@ class Deployments(r.BaseJobExecutor):
                      'echo "DATE=$(git log -1 --format=%cI)"')
 
     def __init__(self, type='deployments', ssh='ssh', connect_timeout=5, timeout=60, update_timeout=600,
-                 send_to=None):
+                 send_to=None, name=None):
         """
         :param send_to: URL einer anderen Instanz, bei deren Deployments sich dieser Rechner beim Start
                         als mobiler Host eintraegt (siehe send)
+        :param name: Name, unter dem sich dieser Rechner bei send eintraegt, Standard ist nxname (nx.get_name())
         """
         super().__init__(type)
         self.ssh_bin = ssh
@@ -227,6 +227,7 @@ class Deployments(r.BaseJobExecutor):
         self.last_cmd = ''
         self.hostdb = HostDB(self)
         self.send_to = send_to
+        self.host_name = name
         self.define_vars('connect_timeout', 'timeout', 'update_timeout')
         if send_to:
             self.delayed(2, lambda: self.send(send_to))
@@ -444,10 +445,9 @@ class Deployments(r.BaseJobExecutor):
     # Hosts senden / eintragen
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def own_host_entry(host: str = '', ssh: str = '') -> dict:
-        """ Eintrag dieses Rechners: Name = Hostname, ssh = <benutzer>@<eigene IP> """
-        host = host or socket.gethostname()
+    def own_host_entry(self, host: str = '', ssh: str = '') -> dict:
+        """ Eintrag dieses Rechners: Name = host, Parameter name bzw. nxname, ssh = <benutzer>@<eigene IP> """
+        host = host or self.host_name or nx.get_name()
         if not ssh:
             try:
                 user = getpass.getuser()
@@ -470,7 +470,9 @@ class Deployments(r.BaseJobExecutor):
         if not url:
             return self.fail("keine url angegeben")
         entry = self.own_host_entry(host, ssh)
-        res = r.remote(url, {'type': remote_type, 'op': 'add_host', **entry})
+        cmds = self.remote_hostinfo_cmds(url, remote_type) or self.hostinfo_cmds()
+        entry['values'] = self.local_hostinfo(cmds)
+        res = r.remote(url, {'type': remote_type, 'op': 'add_host', **entry, 'values': json.dumps(entry['values'])})
         if not isinstance(res, dict) or not res.get('success'):
             msg = (res.get('message') or res.get('error') or '') if isinstance(res, dict) else str(res)
             self.error(f"send an {url} fehlgeschlagen: {msg}")
@@ -478,19 +480,71 @@ class Deployments(r.BaseJobExecutor):
         self.info(f"Host {entry['host']} ({entry['ssh']}) an {url} gesendet")
         return self.success(f"{entry['host']} an {url} gesendet", host=entry)
 
+    def remote_hostinfo_cmds(self, url, remote_type='deployments') -> dict:
+        """ Befehle aus dem Arg hostinfo der Instanz unter url, damit die gesendeten Werte zu deren Spalten passen """
+        res = r.remote(url, {'type': remote_type, 'op': 'hostinfo_cmds'})
+        cmds = res.get('cmds') if isinstance(res, dict) and res.get('success') else None
+        return {str(k): str(v) for k, v in cmds.items()} if isinstance(cmds, dict) else {}
+
+    def local_hostinfo(self, cmds: dict) -> dict:
+        """ Fuehrt die hostinfo-Befehle auf diesem Rechner aus (Shell), Ergebnis {schluessel: ausgabe} """
+        if not cmds:
+            return {}
+        try:
+            res = subprocess.run(self.hostinfo_script(cmds), shell=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, universal_newlines=True, timeout=self.timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.error(f"hostinfo lokal: {e}")
+            return {}
+        return self.parse_hostinfo(res.stdout)
+
+    @op("Befehle aus dem Arg hostinfo (fuer send einer anderen Instanz)", success={'cmds': 'dict'},
+        name='hostinfo_cmds')
+    def hostinfo_cmds_op(self):
+        return self.success(cmds=self.hostinfo_cmds())
+
+    @staticmethod
+    def parse_values(values) -> dict:
+        """ gesendete Host-Infos (dict oder JSON) als {schluessel: text} """
+        if isinstance(values, str):
+            try:
+                values = json.loads(values) if values.strip() else {}
+            except ValueError:
+                return {}
+        return {str(k): '' if v is None else str(v) for k, v in values.items()} if isinstance(values, dict) else {}
+
     @op("Host eintragen bzw. aktualisieren (wird von send einer anderen Instanz aufgerufen)",
         success={'host': 'dict'}, name='add_host')
-    def add_host(self, host: str = '', ssh: str = '', mobile: str = '1'):
+    def add_host(self, host: str = '', ssh: str = '', mobile: str = '1', values: str = ''):
         """
+        Gibt es den Host schon (aus den Deployments oder der Tabelle), werden seine Werte aktualisiert;
+        ssh und mobile werden nur bei per send eingetragenen Hosts geaendert.
+
         :param host: Name des Hosts
         :param ssh: Ziel fuer ssh, z.B. pi@10.0.0.5 (leer = host)
         :param mobile: 1, wenn der Host nicht immer online ist
+        :param values: Host-Infos als JSON {schluessel: ausgabe}, z.B. {"python_version": "Python 3.11.2"}
         """
         host = str(host or '').strip()
         if not host:
             return self.fail("host fehlt")
-        self.hostdb.save(host, ssh=str(ssh or '').strip() or None, mobile=as_bool(mobile), remote=True)
-        return self.success(f"Host {host} eingetragen", host=self.hostdb.get(host), ui_reload=True)
+        existing = self.hosts().get(host)
+        columns = {}
+        if existing is None or existing.get('remote'):
+            columns.update(ssh=str(ssh or '').strip() or None, mobile=as_bool(mobile), remote=True)
+        values = self.parse_values(values)
+        if values:
+            info = dict(self.get_hostinfo(host))
+            info['checked'] = now = time.time()
+            merged = dict(info.get('values') or {})
+            for key, value in values.items():
+                merged[key] = {'value': value, 'time': now}
+            info.update(online=True, error='', last_online=now, values=merged)
+            columns['info'] = info
+        if columns:
+            self.hostdb.save(host, **columns)
+        verb = "aktualisiert" if existing is not None else "eingetragen"
+        return self.success(f"Host {host} {verb}", host=self.hostdb.get(host), ui_reload=True)
 
     @op("Per send/add_host eingetragenen Host entfernen", success={}, name='remove_host')
     def remove_host(self, host: str = ''):

@@ -97,7 +97,7 @@ class SendTestCase(unittest.TestCase):
             return other.execute(dict(data))
 
         with mock.patch.object(dm.r, 'remote', side_effect=fake_remote), \
-                mock.patch.object(dm.socket, 'gethostname', return_value='laptop'), \
+                mock.patch.object(dm.nx, 'get_name', return_value='laptop'), \
                 mock.patch.object(dm.getpass, 'getuser', return_value='pi'), \
                 mock.patch.object(dm.nx, 'get_ip', return_value='10.0.0.5'):
             res = local.execute({'type': 'deployments', 'op': 'send', 'url': 'http://server:7070/'})
@@ -120,6 +120,64 @@ class SendTestCase(unittest.TestCase):
         with mock.patch.object(d, 'send') as send:
             delayed.call_args[0][1]()
         send.assert_called_once_with('http://server:7070/')
+
+    def send_to_other(self, local, other):
+        def fake_remote(url, data={}, **kwargs):
+            return other.execute(dict(data))
+
+        with mock.patch.object(dm.r, 'remote', side_effect=fake_remote), \
+                mock.patch.object(dm.nx, 'get_name', return_value='laptop'), \
+                mock.patch.object(dm.getpass, 'getuser', return_value='pi'), \
+                mock.patch.object(dm.nx, 'get_ip', return_value='10.0.0.5'), \
+                mock.patch.object(local, 'local_hostinfo', return_value={'python_version': 'Python 3.11.2'}) as li:
+            res = local.send('http://server:7070/')
+        self.assertTrue(res['success'], res)
+        return li
+
+    def test_name_overrides_nxname(self):
+        local = dm.Deployments(name='handy')
+        create_root(local)
+        other, _ = create()
+        self.send_to_other(local, other)
+        self.assertIn('handy', other.hosts())
+        self.assertNotIn('laptop', other.hosts())
+
+    def test_values_sent_with_cmds_of_target(self):
+        local, _ = create()
+        other, other_root = create()
+        other_root.args = {'hostinfo': {'python_version': 'python -V'}}
+        li = self.send_to_other(local, other)
+        li.assert_called_once_with({'python_version': 'python -V'})
+        info = other.get_hostinfo('laptop')
+        self.assertTrue(info['online'])
+        self.assertEqual('Python 3.11.2', info['values']['python_version']['value'])
+
+    def test_existing_remote_host_is_updated(self):
+        local, _ = create()
+        other, other_root = create()
+        other.add_host('laptop', 'pi@10.0.0.1', values='{"df": "50%", "python_version": "Python 3.9"}')
+        self.send_to_other(local, other)
+        self.assertEqual(1, len(other_root.nweb.select("SELECT host FROM deployment_hosts")))
+        self.assertEqual('pi@10.0.0.5', other.hosts()['laptop']['ssh'])
+        values = other.get_hostinfo('laptop')['values']
+        self.assertEqual('Python 3.11.2', values['python_version']['value'])
+        self.assertEqual('50%', values['df']['value'])  # nicht gesendete Werte bleiben
+
+    def test_existing_config_host_keeps_ssh(self):
+        local, _ = create()
+        other, other_root = create(deployment=[{'sshhost': 'laptop', 'path': '/home/pi/app'}])
+        self.send_to_other(local, other)
+        host = other.hosts()['laptop']
+        self.assertEqual('laptop', host['ssh'])
+        self.assertFalse(host['remote'])
+        self.assertEqual('Python 3.11.2', other.get_hostinfo('laptop')['values']['python_version']['value'])
+
+    def test_local_hostinfo(self):
+        d = dm.Deployments()
+        with mock.patch.object(dm.subprocess, 'run') as run:
+            run.return_value.stdout = dm.Deployments.HOSTINFO_MARK + 'py\nPython 3.11\n'
+            self.assertEqual({'py': 'Python 3.11'}, d.local_hostinfo({'py': 'python -V'}))
+        self.assertEqual({}, d.local_hostinfo({}))
 
 
 if __name__ == '__main__':

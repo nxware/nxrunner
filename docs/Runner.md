@@ -530,7 +530,7 @@ Variablen: `port`, `host`, `timeout`
 
 ### Deployments
 
-`nxrunner.projects:Deployments(type='deployments', ssh='ssh', connect_timeout=5, timeout=60, update_timeout=600, send_to=None)`
+`nxrunner.projects:Deployments(type='deployments', ssh='ssh', connect_timeout=5, timeout=60, update_timeout=600, send_to=None, name=None)`
 
 Git-Checkouts auf entfernten Rechnern. Die Deployments stehen im Arg `deployment` (ein Eintrag oder eine Liste):
 
@@ -568,12 +568,18 @@ hostinfo:
 | `op=update name` | `git pull` und danach `update_cmd` im Verzeichnis `path` ausführen, anschließend prüfen |
 | `op=hostinfo [host]` | Host-Infos (Arg `hostinfo`) eines bzw. aller SSH-Hosts abfragen und speichern |
 | `op=send [url] [host] [ssh] [remote_type]` | Diesen Rechner bei der Deployments-Instanz unter `url` (Standard `send_to`) als mobilen Host eintragen |
-| `op=add_host host [ssh] [mobile]` | Host in `deployment_hosts` eintragen/aktualisieren (Gegenstück zu `send`) |
+| `op=add_host host [ssh] [mobile] [values]` | Host in `deployment_hosts` eintragen/aktualisieren (Gegenstück zu `send`), `values` = JSON der Host-Infos |
+| `op=hostinfo_cmds` | Befehle aus dem Arg `hostinfo` (von `send` der anderen Instanz abgefragt) |
 | `op=remove_host host` | Eingetragenen Host entfernen |
 
 Neben den SSH-Hosts der Deployments zeigt die Seite **Hosts** die per `send` eingetragenen Rechner (Badge
 „gesendet“, SSH-Ziel `<benutzer>@<IP>`). Mit `send_to='http://server:7070/'` sendet sich der Runner 2 s nach dem
 Start selbst, z.B. als Runner unter `networks` des nxbot-NetworkBot, sobald das Heimnetz verbunden ist.
+
+`send` trägt den Rechner unter `name` ein (Standard: nxname, `nx.get_name()`). Dabei werden die Befehle aus dem
+Arg `hostinfo` des Ziels (ohne Antwort: die eigenen) lokal ausgeführt und die Werte (z.B. `python_version`)
+mitgesendet. Gibt es beim Ziel schon einen Host mit dem Namen, werden seine Werte aktualisiert (nicht gesendete
+bleiben); SSH-Ziel und „mobil“ ändern sich nur bei per `send` eingetragenen Hosts, nicht bei Hosts aus `deployment`.
 
 ---
 
