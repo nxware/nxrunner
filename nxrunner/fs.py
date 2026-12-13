@@ -14,6 +14,7 @@ from nwebclient.runner import op
 
 from nxrunner.jobstore import RemoteJobMixin
 from nxrunner.db.nwebtable import NwebTableMixin
+from nxrunner import NWebDB
 
 
 class Smb(r.BaseJobExecutor):
@@ -261,7 +262,7 @@ class Browse(r.BaseJobExecutor, BrowseView):
         return send_file(path, as_attachment=True, download_name=os.path.basename(path))
 
 
-class BrowseRemote(NwebTableMixin, r.BaseJobExecutor, RemoteJobMixin, BrowseView):
+class BrowseRemote(NWebDB, NwebTableMixin, r.BaseJobExecutor, RemoteJobMixin, BrowseView):
     """
       Browse einer anderen Instanz ueber einen Job-Speicher (wie RemoteRunner): Verzeichnisse (listdir) und
       Dateiinfos (fileinfo) werden als Job an den Browse-Runner remote_type auf target gesendet.
@@ -282,6 +283,7 @@ class BrowseRemote(NwebTableMixin, r.BaseJobExecutor, RemoteJobMixin, BrowseView
           {"type": "rbrowse", "op": "refresh", "what": "listdir", "arg": "sub/dir"}
           {"type": "rbrowse", "op": "requests"}
     """
+    DB_TABLES = ('browse_remote_job',)
 
     TAGS = ['remote']
     TABLE = 'browse_remote_job'

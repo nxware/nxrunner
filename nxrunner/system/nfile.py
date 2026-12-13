@@ -16,9 +16,10 @@ from nwebclient import dev as d
 from nxrunner.system import Wsl
 from nxrunner.db.nwebtable import NwebTableMixin
 from nxrunner.system.progress_js import POLL_STATUS_JS
+from nxrunner import NWebDB
 
 
-class NFile(NwebTableMixin, r.BaseJobExecutor):
+class NFile(NWebDB, NwebTableMixin, r.BaseJobExecutor):
     """
       Indexiert die Dateien von Laufwerken in der Tabelle nfile der nweb-Persistence.
 
@@ -44,6 +45,7 @@ class NFile(NwebTableMixin, r.BaseJobExecutor):
       op=search q=text [drive=name]
       op=ls drive=name [path=sub/dir]
     """
+    DB_TABLES = ('nfile',)
 
     TAGS = ['system', 'files']
 

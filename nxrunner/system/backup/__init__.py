@@ -16,9 +16,10 @@ from nxrunner.system.backup.sources import SOURCES, create_source
 from nxrunner.system.backup.destinations import DESTINATIONS, create_destination
 from nxrunner.db.nwebtable import NwebTableMixin
 from nxrunner.system.progress_js import POLL_STATUS_JS
+from nxrunner import NWebDB
 
 
-class Backup(NwebTableMixin, r.BaseJobExecutor):
+class Backup(NWebDB, NwebTableMixin, r.BaseJobExecutor):
     """
       Backup-System aus Quellen und Zielen, gespeichert in der nweb-Persistence (Arg DB).
 
@@ -55,6 +56,7 @@ class Backup(NwebTableMixin, r.BaseJobExecutor):
       wird abgebrochen (interrupted), der naechste Lauf setzt inkrementell fort.
       Ein gemeinsamer periodic-Thread prueft alle check_interval Sekunden, ob Quellen faellig sind.
     """
+    DB_TABLES = ('backup_source', 'backup_destination', 'backup_source_destination', 'backup_file', 'backup_run')
 
     TAGS = ['system', 'backup']
 

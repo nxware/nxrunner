@@ -51,6 +51,8 @@ from nwebclient import base
 from nwebclient import util as u
 from nwebclient import web as w
 from nwebclient.runner import op
+from nxrunner import NWebDB
+from nxrunner.federation import Federated
 
 
 def esc(value):
@@ -189,11 +191,12 @@ class HostDB:
                 nw.dml(f"DELETE FROM {self.TABLE} WHERE host = ?", [host])
 
 
-class Deployments(r.BaseJobExecutor):
+class Deployments(NWebDB, Federated, r.BaseJobExecutor):
     """
       Deployments (Git-Checkouts per SSH) aus dem Arg 'deployment': Version mit origin vergleichen, aktualisieren
       (git pull und update_cmd im Verzeichnis path).
     """
+    DB_TABLES = ('deployment_hosts',)
 
     ARG_KEY = 'deployment'
     HOSTINFO_KEY = 'hostinfo'
@@ -211,11 +214,13 @@ class Deployments(r.BaseJobExecutor):
                      'echo "DATE=$(git log -1 --format=%cI)"')
 
     def __init__(self, type='deployments', ssh='ssh', connect_timeout=5, timeout=60, update_timeout=600,
-                 send_to=None, name=None):
+                 send_to=None, name=None, keys=None):
         """
         :param send_to: URL einer anderen Instanz, bei deren Deployments sich dieser Rechner beim Start
                         als mobiler Host eintraegt (siehe send)
         :param name: Name, unter dem sich dieser Rechner bei send eintraegt, Standard ist nxname (nx.get_name())
+        :param keys: zusaetzliche Werte fuer send {name: befehl} (dict oder JSON), z.B. {'kernel': 'uname -r'};
+                     werden lokal ausgefuehrt und zusaetzlich zu den hostinfo-Befehlen des Ziels gesendet
         """
         super().__init__(type)
         self.ssh_bin = ssh
@@ -228,6 +233,7 @@ class Deployments(r.BaseJobExecutor):
         self.hostdb = HostDB(self)
         self.send_to = send_to
         self.host_name = name
+        self.keys = self.parse_keys(keys)
         self.define_vars('connect_timeout', 'timeout', 'update_timeout')
         if send_to:
             self.delayed(2, lambda: self.send(send_to))
@@ -235,6 +241,17 @@ class Deployments(r.BaseJobExecutor):
     # ------------------------------------------------------------------
     # Konfiguration
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def parse_keys(keys) -> dict:
+        """ Parameter keys als {name: befehl}, akzeptiert dict oder JSON-Text """
+        if isinstance(keys, str):
+            keys = json.loads(keys) if keys.strip() else {}
+        if keys is None:
+            return {}
+        if not isinstance(keys, dict):
+            raise ValueError(f"keys muss {{name: befehl}} sein: {keys!r}")
+        return {str(k): str(v) for k, v in keys.items()}
 
     def args_value(self, key=None):
         args = getattr(self.getRoot(), 'args', None)
@@ -470,15 +487,20 @@ class Deployments(r.BaseJobExecutor):
         if not url:
             return self.fail("keine url angegeben")
         entry = self.own_host_entry(host, ssh)
-        cmds = self.remote_hostinfo_cmds(url, remote_type) or self.hostinfo_cmds()
+        cmds = {**(self.remote_hostinfo_cmds(url, remote_type) or self.hostinfo_cmds()), **self.keys}
         entry['values'] = self.local_hostinfo(cmds)
         res = r.remote(url, {'type': remote_type, 'op': 'add_host', **entry, 'values': json.dumps(entry['values'])})
         if not isinstance(res, dict) or not res.get('success'):
             msg = (res.get('message') or res.get('error') or '') if isinstance(res, dict) else str(res)
             self.error(f"send an {url} fehlgeschlagen: {msg}")
             return self.fail(f"Senden an {url} fehlgeschlagen: {msg}", host=entry)
-        self.info(f"Host {entry['host']} ({entry['ssh']}) an {url} gesendet")
-        return self.success(f"{entry['host']} an {url} gesendet", host=entry)
+        hint = ''
+        if not entry['values']:
+            hint = (" ohne Werte: keine Befehle (Arg hostinfo beim Ziel oder Parameter keys setzen, Ziel braucht "
+                    "op hostinfo_cmds)")
+            self.error(f"send an {url}:{hint}")
+        self.info(f"Host {entry['host']} ({entry['ssh']}) an {url} gesendet, {len(entry['values'])} Werte")
+        return self.success(f"{entry['host']} an {url} gesendet{hint}", host=entry)
 
     def remote_hostinfo_cmds(self, url, remote_type='deployments') -> dict:
         """ Befehle aus dem Arg hostinfo der Instanz unter url, damit die gesendeten Werte zu deren Spalten passen """
@@ -552,6 +574,55 @@ class Deployments(r.BaseJobExecutor):
             return self.fail(f"Host {host} nicht gefunden")
         self.hostdb.delete(host)
         return self.success(f"Host {host} entfernt", ui_reload=True)
+
+    # ------------------------------------------------------------------
+    # Federation: Hosttabelle zwischen Instanzen abgleichen
+    # ------------------------------------------------------------------
+
+    @op("Hosttabelle und send_to fuer den Abgleich ueber die Federation", success={'hosts': 'list'},
+        name='federation_hosts')
+    def federation_hosts_op(self):
+        return self.success(send_to=bool(self.send_to), hosts=self.hostdb.all())
+
+    def on_federated_instance(self, federation, instance):
+        """ Hosts von instance uebernehmen; Instanzen mit send_to (hier oder dort) werden ausgelassen """
+        if self.send_to:
+            return
+        res = self.federated_call(federation, instance, 'federation_hosts')
+        if not isinstance(res, dict) or not res.get('success'):
+            self.error(f"federation_hosts von {instance.id}: {(res or {}).get('message', res)}")
+            return
+        if res.get('send_to'):
+            return
+        changed = self.merge_hosts(res.get('hosts') or [])
+        if changed:
+            self.info(f"{len(changed)} Hosts von {instance.id} uebernommen: {', '.join(changed)}")
+
+    @staticmethod
+    def info_checked(row) -> float:
+        info = row.get('info') if isinstance(row, dict) else None
+        try:
+            return float((info or {}).get('checked') or 0)
+        except (TypeError, ValueError, AttributeError):
+            return 0.0
+
+    def merge_hosts(self, rows: list) -> list:
+        """ neue Hosts eintragen, bei bekannten die Host-Infos uebernehmen, wenn sie neuer sind """
+        changed = []
+        for row in rows:
+            host = str((row or {}).get('host') or '').strip()
+            if not host:
+                continue
+            local = self.hostdb.get(host)
+            if not local:
+                self.hostdb.save(host, ssh=row.get('ssh'), mobile=as_bool(row.get('mobile')),
+                                 remote=as_bool(row.get('remote')), info=row.get('info') or {})
+            elif self.info_checked(row) > self.info_checked(local):
+                self.hostdb.save(host, info=row.get('info') or {})
+            else:
+                continue
+            changed.append(host)
+        return changed
 
     # ------------------------------------------------------------------
     # Operationen
@@ -785,9 +856,8 @@ class Deployments(r.BaseJobExecutor):
                  col('actions', '', html=True, sortable=False, value=self.col_host_actions)]
         return cols
 
-    @staticmethod
-    def col_host(e):
-        res = esc(e['host'])
+    def col_host(self, e):
+        res = w.a(esc(e['host']), self.link(self.part_host, host=e['host']), hint="Alle Werte des Hosts")
         if e.get('ssh') and e['ssh'] != e['host']:
             res += f' <small>{esc(e["ssh"])}</small>'
         if e.get('remote'):
@@ -799,6 +869,51 @@ class Deployments(r.BaseJobExecutor):
         if e.get('remote'):
             res += self.btn("Entfernen", 'remove_host', "Eingetragenen Host entfernen", host=e['host'])
         return res
+
+    def part_host(self, p: base.Page, params={}):
+        """ Detailseite eines Hosts: Eintrag, alle gespeicherten Werte (auch ohne Spalte) und seine Deployments """
+        self.nav(p)
+        host = str(params.get('host', '') or '')
+        entry = self.hosts().get(host)
+        row = self.hostdb.get(host)
+        if entry is None and not row:
+            p(w.alert_error(esc(f"Host {host} nicht gefunden")))
+            return
+        entry = entry or {'host': host, 'ssh': row.get('ssh') or host, 'mobile': row.get('mobile', False),
+                          'remote': row.get('remote', False)}
+        info = row.get('info') or {}
+        cmds = self.hostinfo_cmds()
+        with p.section(h=f"Host {esc(host)}"):
+            for title, value in (("SSH-Ziel", entry.get('ssh')), ("Mobil", 'ja' if entry.get('mobile') else 'nein'),
+                                 ("Herkunft", "per send eingetragen" if entry.get('remote') else "Arg deployment"),
+                                 ("Status", ('online' if info.get('online') else 'offline') if info.get('checked') else 'unbekannt'),
+                                 ("Geprüft", u.format_datetime(info.get('checked'), empty='-')),
+                                 ("Zuletzt online", u.format_datetime(info.get('last_online'), empty='-')),
+                                 ("Gespeichert", u.format_datetime(row.get('updated'), empty='-')),
+                                 ("Fehler", info.get('error'))):
+                p.prop(title, esc(value or '-'))
+            p.div(self.col_host_actions(entry))
+        with p.section(h="Werte"):
+            values = info.get('values') or {}
+            if not values:
+                p(w.alert_info("Noch keine Werte, per Abfragen (SSH) oder send des Hosts."))
+            else:
+                rows = [{'key': k, 'value': v.get('value', ''), 'time': v.get('time'), 'cmd': cmds.get(k, '')}
+                        for k, v in sorted(values.items())]
+                col = w.Grid.col
+                p.grid(rows, [
+                    col('key', "Name", value=lambda e: e['key']),
+                    col('value', "Wert", html=True, value=lambda e: esc(e['value']).replace('\n', '<br>')),
+                    col('cmd', "Befehl (hostinfo)", value=lambda e: e['cmd'] or '-'),
+                    col('time', "Stand", value=lambda e: u.format_datetime(e['time'], empty='-'),
+                        sort=lambda e: e['time'] or 0),
+                ], params, search=True)
+        deps = [dep for dep in self.deployments() if dep.sshhost == host]
+        if deps:
+            with p.section(h="Deployments"):
+                rows = [{'dep': dep, 'status': self.get_status(dep.name)} for dep in deps]
+                p.grid(rows, self.grid_cols(), params)
+        p.pre('', id='result')
 
     @staticmethod
     def hostvalue(e, key) -> dict:

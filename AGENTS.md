@@ -6,5 +6,6 @@
    Entweder per @op oder define_sig(...)...
  - Methoden sollten nicht länger als 50 Zeilen sein -> Aufteilung in weitere Methoden
 
+ - für andere projekte nutze `vc projects` in der WSL 
 
  - Dateien soll irgendwann alle auf LF umgestellt werden

@@ -1,0 +1,570 @@
+"""
+Federation: Jobs zwischen nxrunner-Instanzen austauschen, abgesichert per JWT
+
+    Config (z.B. /home/pi/nx.d/federation.yml):
+        runners:
+          ferderation: nxrunner.federation:Federation
+
+        ferderation:                  # alternativ federation
+          require_crypt: false        # eingehende Jobs muessen verschluesselt sein
+          instances:
+            - host: 192.168.178.78
+              port: 7070
+              require_crypt: false    # Jobs an diese Instanz verschluesseln
+          keys:
+            key1:
+              type: v4_inner_secret   # HS256 mit V4_INNER_SECRET (nweb.yml, siehe ../n-py)
+            key2:
+              type: openssh
+              file: /home/pi/fog.pri  # privater OpenSSH-Schluessel (ed25519, rsa, ecdsa)
+            key3:
+              type: crypt             # Verschluesselung ueber den Crypt-Runner (nxrunner.system.crypt)
+              runner: crypt           # Name des Runners, Jobs werden immer verschluesselt
+
+    Endpoint /api/nxj (POST): nimmt nur Jobs an, die als JWT mit einem der Schluessel signiert sind.
+    Token als Form-/JSON-Feld token oder Header "Authorization: Bearer <jwt>". Details: docs/NXJ.md
+
+    Job:
+        {"type": "ferderation", "op": "call", "instance": "192.168.178.78:7070", "job": "{\"type\": \"nx\"}"}
+        {"type": "ferderation", "op": "ping", "instance": "192.168.178.78:7070"}
+        {"type": "ferderation", "op": "instances"}
+"""
+import base64
+import hashlib
+import json
+import threading
+import time
+import uuid
+
+import requests
+
+from nwebclient import base
+from nwebclient import nx
+from nwebclient import runner as r
+from nwebclient import util as u
+from nwebclient import web as w
+from nwebclient.runner import op
+
+TOKEN_TTL = 60
+CONFIG_KEYS = ('ferderation', 'federation')
+DEFAULT_INTERVAL = 3267
+
+
+class FederationKey:
+    """ Schluessel zum Signieren/Pruefen der Tokens (und optional zum Verschluesseln) """
+
+    always_crypt = False
+
+    def __init__(self, name, type='v4_inner_secret', file=None, secret=None, **kwargs):
+        self.name = str(name)
+        self.type = str(type)
+        self.file = file
+        if self.type == 'v4_inner_secret':
+            self.secret = secret if secret is not None else v4_inner_secret()
+            self.algorithm = 'HS256'
+        elif self.type == 'openssh':
+            self.private_key, self.algorithm = load_openssh_key(file)
+            self.secret = None
+        else:
+            raise ValueError(f"Unbekannter Schluesseltyp {self.type} ({self.name})")
+
+    def sign_key(self):
+        return self.secret if self.secret is not None else self.private_key
+
+    def verify_key(self):
+        return self.secret if self.secret is not None else self.private_key.public_key()
+
+    def crypt_material(self) -> bytes:
+        if self.secret is not None:
+            return str(self.secret).encode('utf-8')
+        from cryptography.hazmat.primitives import serialization
+        return self.private_key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
+                                              serialization.NoEncryption())
+
+    def fernet(self):
+        from cryptography.fernet import Fernet
+        digest = hashlib.sha256(b'nxj:' + self.crypt_material()).digest()
+        return Fernet(base64.urlsafe_b64encode(digest))
+
+    def encrypt(self, data: bytes) -> str:
+        return self.fernet().encrypt(data).decode('ascii')
+
+    def decrypt(self, token: str) -> bytes:
+        return self.fernet().decrypt(token.encode('ascii'))
+
+    def to_dict(self):
+        return {'name': self.name, 'type': self.type, 'algorithm': self.algorithm, 'file': self.file}
+
+
+class CryptRunnerKey(FederationKey):
+    """
+    Schluessel type: crypt, runner: <name> - Ver-/Entschluesselung ueber den CryptRunner (nxrunner.system.crypt)
+    mit dessen Schluesseldatei; Jobs werden immer verschluesselt. Das JWT wird per HS256 mit einem aus der
+    Schluesseldatei abgeleiteten Secret signiert.
+    """
+
+    always_crypt = True
+
+    def __init__(self, name, runner='crypt', resolve=None, **kwargs):
+        self.name = str(name)
+        self.type = 'crypt'
+        self.runner_name = str(runner or 'crypt')
+        self.file = None
+        self.algorithm = 'HS256'
+        self.secret = None
+        self.resolve = resolve
+
+    def runner(self):
+        runner = self.resolve(self.runner_name) if self.resolve else None
+        if runner is None or not hasattr(runner, 'encrypt_to_base64'):
+            raise ValueError(f"Crypt-Runner {self.runner_name} nicht gefunden")
+        return runner
+
+    def sign_key(self):
+        runner = self.runner()
+        with open(runner.key_file, 'rb') as f:
+            return hashlib.sha256(b'nxj-sign:' + f.read().strip()).hexdigest()
+
+    def verify_key(self):
+        return self.sign_key()
+
+    def encrypt(self, data: bytes) -> str:
+        return self.runner().encrypt_to_base64(data)
+
+    def decrypt(self, token: str) -> bytes:
+        return self.runner().decrypt_base64(token).encode('utf-8')
+
+    def to_dict(self):
+        return {'name': self.name, 'type': self.type, 'algorithm': self.algorithm, 'file': None,
+                'runner': self.runner_name}
+
+
+def make_key(name, entry: dict, resolve=None) -> FederationKey:
+    entry = dict(entry or {})
+    if entry.get('type') == 'crypt':
+        return CryptRunnerKey(name, resolve=resolve, **entry)
+    return FederationKey(name, **entry)
+
+
+def v4_inner_secret():
+    try:
+        from nwebclient import nweb
+        secret = nweb.nweb_cfg.get('V4_INNER_SECRET', '')
+    except Exception:
+        secret = ''
+    if not secret:
+        raise ValueError("V4_INNER_SECRET nicht gesetzt")
+    return secret
+
+
+def load_openssh_key(file):
+    """ privater OpenSSH-Schluessel -> (key, JWT-Algorithmus) """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519, rsa, ec
+    if not file:
+        raise ValueError("openssh-Schluessel braucht file")
+    with open(file, 'rb') as f:
+        data = f.read()
+    try:
+        key = serialization.load_ssh_private_key(data, password=None)
+    except ValueError:
+        key = serialization.load_pem_private_key(data, password=None)
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        return key, 'EdDSA'
+    if isinstance(key, rsa.RSAPrivateKey):
+        return key, 'RS256'
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        return key, 'ES256'
+    raise ValueError(f"Schluesseltyp in {file} nicht unterstuetzt")
+
+
+class Instance:
+    """ Eine entfernte nxrunner-Instanz """
+
+    def __init__(self, host, port=7070, require_crypt=False, name=None, **kwargs):
+        self.host = str(host).strip()
+        if not self.host:
+            raise ValueError("Instanz braucht host")
+        self.port = int(port)
+        self.require_crypt = as_bool(require_crypt)
+        self.name = name or ''
+        self.last_seen = None
+
+    @property
+    def id(self):
+        return f"{self.host}:{self.port}"
+
+    def url(self, path='/api/nxj'):
+        return f"http://{self.host}:{self.port}{path}"
+
+    def to_dict(self):
+        return {'id': self.id, 'host': self.host, 'port': self.port, 'name': self.name,
+                'require_crypt': self.require_crypt, 'last_seen': self.last_seen}
+
+
+def as_bool(value):
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'on', 'ja')
+
+
+class TokenCodec:
+    """ Erzeugt und prueft die JWTs fuer /api/nxj """
+
+    def __init__(self, keys: dict):
+        self.keys = keys
+        self.nonces = {}
+        self.lock = threading.Lock()
+
+    def encode(self, job: dict, key: FederationKey, crypt=False, issuer='') -> str:
+        import jwt
+        now = int(time.time())
+        claims = {'iss': issuer, 'iat': now, 'exp': now + TOKEN_TTL, 'jti': uuid.uuid4().hex}
+        if crypt or key.always_crypt:
+            claims['enc'] = key.encrypt(json.dumps(job).encode('utf-8'))
+        else:
+            claims['job'] = job
+        return jwt.encode(claims, key.sign_key(), algorithm=key.algorithm, headers={'kid': key.name})
+
+    def decode(self, token: str, require_crypt=False) -> dict:
+        """ Job aus dem Token; ValueError bei ungueltigem Token """
+        import jwt
+        try:
+            kid = jwt.get_unverified_header(token).get('kid')
+        except jwt.PyJWTError as e:
+            raise ValueError(f"Token ungueltig: {e}")
+        key = self.keys.get(kid)
+        if key is None:
+            raise ValueError(f"Unbekannter Schluessel {kid}")
+        try:
+            claims = jwt.decode(token, key.verify_key(), algorithms=[key.algorithm], options={'require': ['exp', 'jti']})
+        except jwt.PyJWTError as e:
+            raise ValueError(f"Token ungueltig: {e}")
+        self.check_replay(claims['jti'], claims['exp'])
+        return self.job_of(claims, key, require_crypt)
+
+    @staticmethod
+    def job_of(claims, key, require_crypt) -> dict:
+        if 'enc' in claims:
+            from cryptography.fernet import InvalidToken
+            try:
+                job = json.loads(key.decrypt(claims['enc']))
+            except (InvalidToken, ValueError) as e:
+                raise ValueError(f"Entschluesseln fehlgeschlagen: {e or type(e).__name__}")
+        elif require_crypt or key.always_crypt:
+            raise ValueError("Unverschluesselter Job nicht erlaubt (require_crypt)")
+        else:
+            job = claims.get('job')
+        if not isinstance(job, dict):
+            raise ValueError("Token enthaelt keinen Job")
+        return job
+
+    def check_replay(self, jti, exp):
+        now = time.time()
+        with self.lock:
+            for k in [k for k, e in self.nonces.items() if e < now]:
+                del self.nonces[k]
+            if jti in self.nonces:
+                raise ValueError("Token bereits verwendet")
+            self.nonces[jti] = exp
+
+
+class Federated:
+    """
+      Mixin fuer Runner, die mit anderen Instanzen ueber die Federation (/api/nxj) zusammenarbeiten.
+
+      Die Federation ruft periodisch (interval, Standard 3267 s) on_federated_instance fuer jede Instanz auf,
+      auf der ein Runner mit demselben Typ laeuft, der ebenfalls Federated ist.
+    """
+
+    def on_federated_instance(self, federation: "Federation", instance: "Instance"):
+        """ Abgleich mit dem gleichnamigen Runner auf instance, z.B. per federated_call """
+        pass
+
+    def federated_call(self, federation: "Federation", instance: "Instance", op_name: str, **kwargs) -> dict:
+        """ Op op_name des gleichnamigen Runners auf instance signiert ausfuehren """
+        return federation.send_job(instance, {'type': self.type, 'op': op_name, **kwargs})
+
+
+class Federation(r.BaseJobExecutor):
+    """
+      nxrunner.federation:Federation
+      Jobs signiert an andere Instanzen senden und ueber /api/nxj annehmen
+    """
+
+    TYPE = 'ferderation'
+
+    def __init__(self, type=None, args: u.Args = None, config=None, start=True):
+        super().__init__(type or self.TYPE)
+        self.args = args
+        self.config = config if config is not None else self.read_config()
+        self.keys = self.load_keys(self.config.get('keys') or {})
+        self.codec = TokenCodec(self.keys)
+        self.instances = {}
+        for entry in self.config.get('instances') or []:
+            self.add_instance(Instance(**entry))
+        self.require_crypt = as_bool(self.config.get('require_crypt', False))
+        self.sync = True
+        self.interval = int(self.config.get('interval', DEFAULT_INTERVAL) or DEFAULT_INTERVAL)
+        self.define_vars('require_crypt', 'interval', 'sync')
+        if start:
+            self.periodic(self.interval, self.federate, daemon=True)
+
+    # ------------------------------------------------------------------
+    # Konfiguration
+    # ------------------------------------------------------------------
+
+    def read_config(self) -> dict:
+        args = self.args
+        if args is None or not hasattr(args, 'get'):
+            args = u.Args()
+        for key in CONFIG_KEYS:
+            value = args.get(key, None)
+            if isinstance(value, str) and value.strip()[:1] == '{':
+                value = json.loads(value)
+            if isinstance(value, dict):
+                return value
+        return {}
+
+    def load_keys(self, entries: dict) -> dict:
+        keys = {}
+        for name, entry in entries.items():
+            try:
+                keys[str(name)] = make_key(name, entry, resolve=self.find_runner)
+            except Exception as e:
+                self.error(f"Schluessel {name} nicht geladen: {e}")
+        return keys
+
+    def find_runner(self, name):
+        """ Runner name des Root-Dispatchers (z.B. der Crypt-Runner fuer Schluessel type: crypt) """
+        root = self.getRoot()
+        if root is None or not hasattr(root, 'get_runner'):
+            return None
+        return root.get_runner(name)
+
+    def add_instance(self, inst: Instance) -> Instance:
+        existing = self.instances.get(inst.id)
+        if existing is not None:
+            existing.name = inst.name or existing.name
+            existing.last_seen = inst.last_seen or existing.last_seen
+            return existing
+        self.instances[inst.id] = inst
+        return inst
+
+    def instance(self, ident) -> Instance:
+        ident = str(ident or '').strip()
+        if ident in self.instances:
+            return self.instances[ident]
+        for inst in self.instances.values():
+            if ident in (inst.host, inst.name):
+                return inst
+        raise KeyError(f"Instanz {ident} nicht gefunden")
+
+    def default_key(self, name='') -> FederationKey:
+        if name:
+            if name not in self.keys:
+                raise KeyError(f"Schluessel {name} nicht vorhanden")
+            return self.keys[name]
+        if not self.keys:
+            raise KeyError("Kein Schluessel konfiguriert")
+        return next(iter(self.keys.values()))
+
+    # ------------------------------------------------------------------
+    # Senden
+    # ------------------------------------------------------------------
+
+    def send_job(self, inst: Instance, job: dict, key_name='') -> dict:
+        key = self.default_key(key_name)
+        token = self.codec.encode(job, key, crypt=inst.require_crypt, issuer=nx.get_name())
+        try:
+            resp = requests.post(inst.url(), data={'token': token}, timeout=30)
+            res = resp.json()
+        except Exception as e:
+            return {'success': False, 'message': f"{inst.id}: {e}"}
+        inst.last_seen = time.time()
+        return res if isinstance(res, dict) else {'success': True, 'value': res}
+
+    @staticmethod
+    def parse_job(job) -> dict:
+        if isinstance(job, dict):
+            return job
+        value = json.loads(job) if str(job or '').strip() else None
+        if not isinstance(value, dict):
+            raise ValueError("job muss ein JSON-Objekt sein")
+        return value
+
+    @op("Job signiert an eine Instanz senden (/api/nxj)", success={'result': 'dict'}, name='call')
+    def call_op(self, instance: str = '', job: str = '', key: str = ''):
+        """
+        :param instance: host:port, host oder Name der Instanz
+        :param job: Job als JSON, z.B. {"type": "nx", "op": "get_nxname"}
+        :param key: Name des Schluessels (leer = erster)
+        """
+        try:
+            inst = self.instance(instance)
+            data = self.parse_job(job)
+            res = self.send_job(inst, data, key)
+        except (KeyError, ValueError) as e:
+            return self.fail(str(e))
+        return self.success(f"Antwort von {inst.id}", result=res)
+
+    @op("Instanz anpingen (signierter get_nxname-Job)", success={'name': 'str'}, name='ping')
+    def ping_op(self, instance: str = ''):
+        try:
+            inst = self.instance(instance)
+        except KeyError as e:
+            return self.fail(str(e))
+        res = self.send_job(inst, {'op': 'get_nxname'})
+        if not res.get('success'):
+            return self.fail(f"{inst.id}: {res.get('message', res)}")
+        inst.name = str(res.get('value') or inst.name)
+        return self.success(f"{inst.id} ist {inst.name}", name=inst.name, ui_reload=True)
+
+    @op("Bekannte Instanzen", success={'instances': 'list'}, name='instances')
+    def instances_op(self):
+        return self.success(instances=[i.to_dict() for i in self.instances.values()])
+
+    @op("Konfigurierte Schluessel", success={'keys': 'list'}, name='keys')
+    def keys_op(self):
+        return self.success(keys=[k.to_dict() for k in self.keys.values()])
+
+    # ------------------------------------------------------------------
+    # Federated-Runner abgleichen
+    # ------------------------------------------------------------------
+
+    def local_federated(self) -> list:
+        """ geladene Runner des Root-Dispatchers mit dem Mixin Federated """
+        root = self.getRoot()
+        runners = root.loaded() if root is not None and hasattr(root, 'loaded') else []
+        return [rn for rn in runners if isinstance(rn, Federated) and rn is not self]
+
+    @op("Welche der Typen (kommagetrennt) laufen hier als Federated-Runner", success={'types': 'list'},
+        name='federated_runners')
+    def federated_runners_op(self, types: str = ''):
+        found = []
+        for name in [t.strip() for t in str(types or '').split(',') if t.strip()]:
+            try:
+                runner = self.find_runner(name)
+            except Exception:
+                runner = None
+            if isinstance(runner, Federated) and self.sync:
+                found.append(name)
+        return self.success(types=found)
+
+    def federate_instance(self, inst: Instance, runners: list) -> list:
+        """ on_federated_instance fuer alle runners, die auf inst ebenfalls laufen; Ergebnis: deren Typen """
+        res = self.send_job(inst, {'type': self.type, 'op': 'federated_runners',
+                                   'types': ','.join(rn.type for rn in runners)})
+        if not res.get('success'):
+            self.error(f"Federation {inst.id}: {res.get('message', res)}")
+            return []
+        remote = set(res.get('types') or [])
+        done = []
+        for runner in runners:
+            if runner.type not in remote:
+                continue
+            try:
+                runner.on_federated_instance(self, inst)
+                done.append(runner.type)
+            except Exception as e:
+                self.error(f"{runner.type}.on_federated_instance({inst.id}): {e}")
+        return done
+
+    def federate(self) -> dict:
+        """ periodisch: alle Federated-Runner mit allen Instanzen abgleichen, Ergebnis {instanz: [typen]} """
+        if not self.sync:
+            return {}
+        runners = self.local_federated()
+        if not runners:
+            return {}
+        return {inst.id: self.federate_instance(inst, runners) for inst in list(self.instances.values())}
+
+    @op("Sync aller Federated-Runner ein-/ausschalten (nur im RAM)", success={'enabled': 'bool'}, name='set_sync')
+    def set_sync_op(self, enabled: str = '1'):
+        self.sync = as_bool(enabled)
+        return self.success(f"Sync {'an' if self.sync else 'aus'}", enabled=self.sync, ui_reload=True)
+
+    @op("Federated-Runner jetzt mit allen Instanzen abgleichen", success={'result': 'dict'}, name='federate')
+    def federate_op(self):
+        result = self.federate()
+        return self.success(f"{len(result)} Instanzen abgeglichen", result=result)
+
+    # ------------------------------------------------------------------
+    # Empfangen: /api/nxj
+    # ------------------------------------------------------------------
+
+    def handle_token(self, token: str) -> dict:
+        """ prueft das Token und fuehrt den Job auf dieser Instanz aus """
+        if not token:
+            return {'success': False, 'message': 'Token fehlt'}
+        try:
+            job = self.codec.decode(token, require_crypt=self.require_crypt)
+        except ValueError as e:
+            self.error(f"/api/nxj abgelehnt: {e}")
+            return {'success': False, 'message': str(e)}
+        root = self.getRoot() or self
+        return root.execute(job)
+
+    @staticmethod
+    def token_of(request) -> str:
+        auth = request.headers.get('Authorization', '')
+        if auth.startswith('Bearer '):
+            return auth[7:].strip()
+        token = request.form.get('token') or request.args.get('token')
+        if not token and request.is_json:
+            token = (request.get_json(silent=True) or {}).get('token')
+        return str(token or '')
+
+    def nxj_http(self):
+        from flask import request, Response
+        res = self.handle_token(self.token_of(request))
+        status = 401 if not res.get('success', True) and self.is_auth_error(res) else 200
+        return Response(json.dumps(res, default=str, ensure_ascii=False), status=status,
+                        mimetype='application/json')
+
+    @staticmethod
+    def is_auth_error(res) -> bool:
+        msg = str(res.get('message', ''))
+        return any(t in msg for t in ('Token', 'Schluessel', 'require_crypt', 'Entschluesseln'))
+
+    def setupRestApp(self, app):
+        try:
+            app.add_url_rule('/api/nxj', 'nxrunner_api_nxj', view_func=self.nxj_http, methods=['POST'])
+            self.info('Federation: /api/nxj eingerichtet')
+        except Exception as e:
+            self.error('/api/nxj nicht eingerichtet: ' + str(e))
+
+    # ------------------------------------------------------------------
+    # Seite
+    # ------------------------------------------------------------------
+
+    def nav(self, p: base.Page, active=None):
+        p.nav(("Uebersicht", self.link(self.part_index), "Instanzen und Schluessel"),
+              ("Einstellungen", self.link(self.part_settings), "Abgleich (Sync) der Federated-Runner ein-/ausschalten"),
+              active=active)
+
+    def part_index(self, p: base.Page, params={}):
+        self.nav(p, "Uebersicht")
+        p.h2("Instanzen")
+        p(self.instances_table())
+        p.h2("Schluessel")
+        rows = [[k.name, k.type, k.algorithm, k.file or ''] for k in self.keys.values()]
+        p(w.table([['Name', 'Typ', 'Algorithmus', 'Datei']] + rows))
+        p.p(f"Eingehend: POST /api/nxj, require_crypt={self.require_crypt}")
+
+    def part_settings(self, p: base.Page, params={}):
+        self.nav(p, "Einstellungen")
+        p.h2("Sync")
+        p.p(f"Federated-Runner werden alle {self.interval} s mit den Instanzen abgeglichen. "
+            f"Sync ist {'an' if self.sync else 'aus'} (gilt bis zum Neustart).")
+        p.div(self.action_btn({'type': self.type, 'op': 'set_sync', 'enabled': '0' if self.sync else '1'},
+                              label="Abschalten" if self.sync else "Einschalten",
+                              hint="Abgleich aller Federated-Runner " + ("abschalten" if self.sync else "einschalten")))
+
+    def instances_table(self):
+        rows = [['Instanz', 'Name', 'Verschluesselt', '']]
+        for inst in self.instances.values():
+            btn = self.action_btn({'type': self.type, 'op': 'ping', 'instance': inst.id}, label="Ping",
+                                  hint=f"Signierten Test-Job an {inst.id} senden")
+            rows.append([inst.id, inst.name, 'ja' if inst.require_crypt else 'nein', btn])
+        return w.table(rows)

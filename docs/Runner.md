@@ -530,7 +530,7 @@ Variablen: `port`, `host`, `timeout`
 
 ### Deployments
 
-`nxrunner.projects:Deployments(type='deployments', ssh='ssh', connect_timeout=5, timeout=60, update_timeout=600, send_to=None, name=None)`
+`nxrunner.projects:Deployments(type='deployments', ssh='ssh', connect_timeout=5, timeout=60, update_timeout=600, send_to=None, name=None, keys=None)`
 
 Git-Checkouts auf entfernten Rechnern. Die Deployments stehen im Arg `deployment` (ein Eintrag oder eine Liste):
 
@@ -580,6 +580,17 @@ Start selbst, z.B. als Runner unter `networks` des nxbot-NetworkBot, sobald das 
 Arg `hostinfo` des Ziels (ohne Antwort: die eigenen) lokal ausgeführt und die Werte (z.B. `python_version`)
 mitgesendet. Gibt es beim Ziel schon einen Host mit dem Namen, werden seine Werte aktualisiert (nicht gesendete
 bleiben); SSH-Ziel und „mobil“ ändern sich nur bei per `send` eingetragenen Hosts, nicht bei Hosts aus `deployment`.
+
+`keys` (`{name: befehl}`, dict oder JSON) sind zusätzliche Werte, die `send` lokal ermittelt und mitsendet,
+auch wenn das Ziel sie nicht in `hostinfo` hat:
+
+```
+deployments: nxrunner.projects:Deployments(send_to='http://server:7070/', name='handy', keys={'kernel': 'uname -r', 'uptime': 'uptime -p'})
+```
+
+Werte ohne Spalte auf der Seite **Hosts** zeigt die **Detailseite** des Hosts (Link auf den Hostnamen,
+`?type=deployments&deployments=host&host=<name>`): SSH-Ziel, Herkunft, online/offline, alle gespeicherten
+Werte mit Befehl und Stand, die Deployments des Hosts sowie Abfragen/Entfernen.
 
 ---
 

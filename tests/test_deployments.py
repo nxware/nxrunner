@@ -179,6 +179,49 @@ class SendTestCase(unittest.TestCase):
             self.assertEqual({'py': 'Python 3.11'}, d.local_hostinfo({'py': 'python -V'}))
         self.assertEqual({}, d.local_hostinfo({}))
 
+    def test_keys_are_sent_additionally(self):
+        local = dm.Deployments(keys={'kernel': 'uname -r'})
+        create_root(local)
+        other, other_root = create()
+        other_root.args = {'hostinfo': {'python_version': 'python -V'}}
+        li = self.send_to_other(local, other)
+        li.assert_called_once_with({'python_version': 'python -V', 'kernel': 'uname -r'})
+
+    def test_keys_parse(self):
+        self.assertEqual({'kernel': 'uname -r'}, dm.Deployments.parse_keys('{"kernel": "uname -r"}'))
+        self.assertEqual({}, dm.Deployments.parse_keys(None))
+        with self.assertRaises(ValueError):
+            dm.Deployments.parse_keys(['uname -r'])
+
+
+class HostPageTestCase(unittest.TestCase):
+
+    def test_part_host_shows_all_values(self):
+        d, root = create(deployment=[{'sshhost': 'handy', 'path': '/data/app'}])
+        root.args['hostinfo'] = {'python_version': 'python -V'}
+        d.add_host('handy', 'pi@10.0.0.5', values='{"python_version": "Python 3.11", "kernel": "6.1.0-rpi"}')
+        p = b.Page(owner=d)
+        d.part_host(p, {'host': 'handy'})
+        html = str(p)
+        for text in ('Host handy', 'Python 3.11', 'kernel', '6.1.0-rpi', 'python -V', 'handy-app'):
+            self.assertIn(text, html)
+        # Host aus deployment: SSH-Ziel bleibt sshhost
+        self.assertIn('SSH-Ziel: <span>handy</span>', html)
+        self.assertNotIn('pi@10.0.0.5', html)
+
+    def test_part_host_unknown(self):
+        d, root = create()
+        p = b.Page(owner=d)
+        d.part_host(p, {'host': 'gibtsnicht'})
+        self.assertIn('nicht gefunden', str(p))
+
+    def test_hosts_grid_links_detail(self):
+        d, root = create()
+        d.add_host('handy')
+        p = b.Page(owner=d)
+        d.part_hosts(p, {})
+        self.assertIn('host=handy', str(p))
+
 
 if __name__ == '__main__':
     unittest.main()

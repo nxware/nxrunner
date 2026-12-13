@@ -32,6 +32,7 @@ from nxrunner.projects.metrics.backfill import ALL_MONTHS, Backfill, missing_mon
 from nxrunner.projects.metrics.history import SOURCE_LIVE, MetricsHistory, month_of
 from nxrunner.projects.metrics import history_view
 from nxrunner.projects.metrics.history_view import HistoryView
+from nxrunner import NWebDB
 
 
 SOURCE_EXTS = ['java', 'py', 'html', 'css', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'php', 'rt', 'kt',
@@ -76,10 +77,11 @@ def _exclude_filter_checkbox(checked: bool) -> str:
             f'<input type="checkbox" name="exclude" value="1"{" checked" if checked else ""}> exclude_filter</label> ')
 
 
-class Projects(r.BaseJobExecutor):
+class Projects(NWebDB, r.BaseJobExecutor):
     """
     Verwaltet die in nweb.json:repos definierten Projekte, laedt sie als passende Projekt-Runner und bietet Grid, Suche, Abhaengigkeitsgraph und paralleles git pull.
     """
+    DB_TABLES = ('project_metrics',)
 
     def __init__(self, args: u.Args = {}):
         super().__init__('projects')
@@ -1078,10 +1080,11 @@ class PackageJson:
         return self.data.get('scripts', {})
 
 
-class ProjectDir(r.BaseJobExecutor):
+class ProjectDir(NWebDB, r.BaseJobExecutor):
     """
     Projektverzeichnis mit Dateiansicht, Suche, TODO-Liste, Metriken, README und Aktionen fuer Git, Docker, Docker Compose, npm und Shell-Skripte.
     """
+    DB_TABLES = ('project_metrics',)
 
     TAGS = []
 

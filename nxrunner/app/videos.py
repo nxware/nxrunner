@@ -45,6 +45,7 @@ from nwebclient import runner as r, base
 from nwebclient.runner import op
 from nwebclient import web as w
 from nwebclient import util as u
+from nxrunner import NWebDB
 
 
 VIDEO_EXTS = ['mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'mpg', 'mpeg', 'ts', '3gp']
@@ -576,10 +577,11 @@ class Video(r.BaseJobExecutor):
         """)
 
 
-class Videos(r.BaseJobExecutor):
+class Videos(NWebDB, r.BaseJobExecutor):
     """
     Zeigt die Videos eines Verzeichnisses, ein ausgewaehltes Video wird im Video-Runner bearbeitet.
     """
+    DB_TABLES = ('nxrunner__video',)
 
     def __init__(self, path: str = '~/Videos', video: str = 'video', type: str = 'videos'):
         super().__init__(type)
