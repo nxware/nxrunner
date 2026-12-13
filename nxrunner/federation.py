@@ -216,10 +216,12 @@ class TokenCodec:
         self.nonces = {}
         self.lock = threading.Lock()
 
-    def encode(self, job: dict, key: FederationKey, crypt=False, issuer='') -> str:
+    def encode(self, job: dict, key: FederationKey, crypt=False, issuer='', port=None) -> str:
         import jwt
         now = int(time.time())
         claims = {'iss': issuer, 'iat': now, 'exp': now + TOKEN_TTL, 'jti': uuid.uuid4().hex}
+        if port:
+            claims['port'] = int(port)  # damit die Gegenseite diese Instanz eintragen kann
         if crypt or key.always_crypt:
             claims['enc'] = key.encrypt(json.dumps(job).encode('utf-8'))
         else:
@@ -228,6 +230,10 @@ class TokenCodec:
 
     def decode(self, token: str, require_crypt=False) -> dict:
         """ Job aus dem Token; ValueError bei ungueltigem Token """
+        return self.decode_with_claims(token, require_crypt)[0]
+
+    def decode_with_claims(self, token: str, require_crypt=False) -> tuple:
+        """ (job, claims) aus dem Token; ValueError bei ungueltigem Token """
         import jwt
         try:
             kid = jwt.get_unverified_header(token).get('kid')
@@ -241,7 +247,7 @@ class TokenCodec:
         except jwt.PyJWTError as e:
             raise ValueError(f"Token ungueltig: {e}")
         self.check_replay(claims['jti'], claims['exp'])
-        return self.job_of(claims, key, require_crypt)
+        return self.job_of(claims, key, require_crypt), claims
 
     @staticmethod
     def job_of(claims, key, require_crypt) -> dict:
@@ -383,14 +389,19 @@ class Federation(r.BaseJobExecutor):
     # ------------------------------------------------------------------
 
     def send_job(self, inst: Instance, job: dict, key_name='') -> dict:
-        key = self.default_key(key_name)
-        token = self.codec.encode(job, key, crypt=inst.require_crypt, issuer=nx.get_name())
+        try:
+            key = self.default_key(key_name)
+            token = self.codec.encode(job, key, crypt=inst.require_crypt, issuer=nx.get_name(),
+                                     port=self.own_port())
+        except (KeyError, ValueError) as e:
+            return {'success': False, 'message': str(e).strip("'")}
         try:
             resp = requests.post(inst.url(), data={'token': token}, timeout=30)
             res = resp.json()
         except Exception as e:
             return {'success': False, 'message': f"{inst.id}: {e}"}
-        inst.last_seen = time.time()
+        if resp.status_code == 200:  # Token angenommen: erfolgreicher Kontakt
+            inst.last_seen = time.time()
         return res if isinstance(res, dict) else {'success': True, 'value': res}
 
     @staticmethod
@@ -417,17 +428,27 @@ class Federation(r.BaseJobExecutor):
             return self.fail(str(e))
         return self.success(f"Antwort von {inst.id}", result=res)
 
-    @op("Instanz anpingen (signierter get_nxname-Job)", success={'name': 'str'}, name='ping')
-    def ping_op(self, instance: str = ''):
-        try:
-            inst = self.instance(instance)
-        except KeyError as e:
-            return self.fail(str(e))
+    def ping_instance(self, inst: Instance) -> dict:
+        """ signierter get_nxname-Job, Ergebnis {'success', 'name' | 'message'} """
         res = self.send_job(inst, {'op': 'get_nxname'})
         if not res.get('success'):
-            return self.fail(f"{inst.id}: {res.get('message', res)}")
+            return {'success': False, 'message': str(res.get('message', res))}
         inst.name = str(res.get('value') or inst.name)
-        return self.success(f"{inst.id} ist {inst.name}", name=inst.name, ui_reload=True)
+        return {'success': True, 'name': inst.name}
+
+    @op("Instanz anpingen (signierter get_nxname-Job), leer = alle Instanzen", success={'results': 'dict'},
+        name='ping')
+    def ping_op(self, instance: str = ''):
+        try:
+            targets = [self.instance(instance)] if str(instance or '').strip() else list(self.instances.values())
+        except KeyError as e:
+            return self.fail(str(e))
+        if not targets:
+            return self.fail("Keine Instanzen konfiguriert")
+        results = {inst.id: self.ping_instance(inst) for inst in targets}
+        msg = ', '.join(f"{i}: {r['name'] if r['success'] else r['message']}" for i, r in results.items())
+        ok = all(r['success'] for r in results.values())
+        return (self.success if ok else self.fail)(msg, results=results, ui_reload=True)
 
     @op("Bekannte Instanzen", success={'instances': 'list'}, name='instances')
     def instances_op(self):
@@ -502,17 +523,37 @@ class Federation(r.BaseJobExecutor):
     # Empfangen: /api/nxj
     # ------------------------------------------------------------------
 
-    def handle_token(self, token: str) -> dict:
-        """ prueft das Token und fuehrt den Job auf dieser Instanz aus """
+    def handle_token(self, token: str, remote_addr: str = None) -> dict:
+        """ prueft das Token, traegt die aufrufende Instanz ein und fuehrt den Job auf dieser Instanz aus """
         if not token:
             return {'success': False, 'message': 'Token fehlt'}
         try:
-            job = self.codec.decode(token, require_crypt=self.require_crypt)
+            job, claims = self.codec.decode_with_claims(token, require_crypt=self.require_crypt)
         except ValueError as e:
             self.error(f"/api/nxj abgelehnt: {e}")
             return {'success': False, 'message': str(e)}
+        self.register_caller(remote_addr, claims)
         root = self.getRoot() or self
         return root.execute(job)
+
+    def register_caller(self, remote_addr: str, claims: dict):
+        """ aufrufende Instanz (IP, Port und Name aus dem Token) eintragen bzw. letzten Kontakt aktualisieren """
+        if not remote_addr:
+            return None
+        try:
+            inst = Instance(remote_addr, claims.get('port') or 7070, name=claims.get('iss') or '')
+        except (TypeError, ValueError):
+            return None
+        inst.last_seen = time.time()
+        return self.add_instance(inst)
+
+    def own_port(self) -> int:
+        """ Port dieser Instanz (Arg port, Standard 7070) """
+        args = self.args if self.args is not None and hasattr(self.args, 'get') else {}
+        try:
+            return int(args.get('port', 7070) or 7070)
+        except (TypeError, ValueError):
+            return 7070
 
     @staticmethod
     def token_of(request) -> str:
@@ -526,7 +567,7 @@ class Federation(r.BaseJobExecutor):
 
     def nxj_http(self):
         from flask import request, Response
-        res = self.handle_token(self.token_of(request))
+        res = self.handle_token(self.token_of(request), request.remote_addr)
         status = 401 if not res.get('success', True) and self.is_auth_error(res) else 200
         return Response(json.dumps(res, default=str, ensure_ascii=False), status=status,
                         mimetype='application/json')
@@ -571,9 +612,26 @@ class Federation(r.BaseJobExecutor):
                               hint="Abgleich aller Federated-Runner " + ("abschalten" if self.sync else "einschalten")))
 
     def instances_table(self):
-        rows = [['Instanz', 'Name', 'Verschluesselt', '']]
+        rows = [['Instanz', 'Name', 'Verschluesselt', 'Letzter Kontakt', '']]
         for inst in self.instances.values():
             btn = self.action_btn({'type': self.type, 'op': 'ping', 'instance': inst.id}, label="Ping",
                                   hint=f"Signierten Test-Job an {inst.id} senden")
-            rows.append([inst.id, inst.name, 'ja' if inst.require_crypt else 'nein', btn])
+            rows.append([inst.id, inst.name, 'ja' if inst.require_crypt else 'nein',
+                         self.format_time(inst.last_seen), btn])
         return w.table(rows)
+
+    @staticmethod
+    def format_time(ts) -> str:
+        """ Zeitstempel als Datum/Uhrzeit mit Abstand, z.B. 13.12.2026 14:05:03 (vor 5 min) """
+        if not ts:
+            return 'nie'
+        ago = max(0, int(time.time() - ts))
+        if ago < 60:
+            rel = f"{ago} s"
+        elif ago < 3600:
+            rel = f"{ago // 60} min"
+        elif ago < 86400:
+            rel = f"{ago // 3600} h"
+        else:
+            rel = f"{ago // 86400} d"
+        return time.strftime('%d.%m.%Y %H:%M:%S', time.localtime(ts)) + f" (vor {rel})"

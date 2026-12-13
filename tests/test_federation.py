@@ -182,6 +182,24 @@ class FederationTest(unittest.TestCase):
             fed = Federation(config={}, start=False)
         self.assertEqual(fed.keys, {})
 
+    def test_caller_registered(self):
+        fed, _ = make_federation()
+        token = fed.codec.encode({'op': 'y'}, fed.keys['key1'], issuer='laptop', port=7071)
+        self.assertTrue(fed.handle_token(token, '10.0.0.7')['success'])
+        inst = fed.instances['10.0.0.7:7071']
+        self.assertEqual(inst.name, 'laptop')
+        self.assertIsNotNone(inst.last_seen)
+        token = fed.codec.encode({'op': 'y'}, fed.keys['key1'], issuer='x')
+        fed.handle_token(token, '192.168.178.78')
+        self.assertEqual(len(fed.instances), 2)
+        self.assertIsNotNone(fed.instances['192.168.178.78:7070'].last_seen)
+
+    def test_rejected_caller_not_registered(self):
+        fed, _ = make_federation()
+        token = TokenCodec({}).encode({'op': 'y'}, FederationKey('key1', secret='falsch'), port=7071)
+        fed.handle_token(token, '10.0.0.8')
+        self.assertNotIn('10.0.0.8:7071', fed.instances)
+
 class DeploymentsFederationTest(unittest.TestCase):
 
     def make(self, send_to=None, remote=None):
