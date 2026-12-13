@@ -352,10 +352,16 @@ class Federation(r.BaseJobExecutor):
 
     def find_runner(self, name):
         """ Runner name des Root-Dispatchers (z.B. der Crypt-Runner fuer Schluessel type: crypt) """
-        root = self.getRoot()
-        if root is None or not hasattr(root, 'get_runner'):
-            return None
-        return root.get_runner(name)
+        d = self.dispatcher()
+        return d.get_runner(name) if d is not None and hasattr(d, 'get_runner') else None
+
+    def dispatcher(self):
+        """ LazyDispatcher, in dem dieser Runner haengt (getRoot ist ggf. ein Objekt darueber), sonst None """
+        d = self.getParentClass(r.LazyDispatcher)
+        if d is None:
+            root = self.getRoot()
+            d = root if hasattr(root, 'get_runner') or hasattr(root, 'loaded') else None
+        return d
 
     def add_instance(self, inst: Instance) -> Instance:
         existing = self.instances.get(inst.id)
@@ -464,8 +470,8 @@ class Federation(r.BaseJobExecutor):
 
     def local_federated(self) -> list:
         """ geladene Runner des Root-Dispatchers mit dem Mixin Federated """
-        root = self.getRoot()
-        runners = root.loaded() if root is not None and hasattr(root, 'loaded') else []
+        d = self.dispatcher()
+        runners = d.loaded() if d is not None and hasattr(d, 'loaded') else []
         return [rn for rn in runners if isinstance(rn, Federated) and rn is not self]
 
     @op("Welche der Typen (kommagetrennt) laufen hier als Federated-Runner", success={'types': 'list'},
@@ -504,6 +510,7 @@ class Federation(r.BaseJobExecutor):
         """ periodisch: alle Federated-Runner mit allen Instanzen abgleichen, Ergebnis {instanz: [typen]} """
         if not self.sync:
             return {}
+        self.info("periodic: federate()")
         runners = self.local_federated()
         if not runners:
             return {}
@@ -538,6 +545,11 @@ class Federation(r.BaseJobExecutor):
 
     def register_caller(self, remote_addr: str, claims: dict):
         """ aufrufende Instanz (IP, Port und Name aus dem Token) eintragen bzw. letzten Kontakt aktualisieren """
+        name = str(claims.get('iss') or '')
+        known = self.instance_by_name(name)
+        if known is not None:  # Instanz mit diesem Namen schon bekannt: kein weiterer Eintrag
+            known.last_seen = time.time()
+            return known
         if not remote_addr:
             return None
         try:
@@ -546,6 +558,12 @@ class Federation(r.BaseJobExecutor):
             return None
         inst.last_seen = time.time()
         return self.add_instance(inst)
+
+    def instance_by_name(self, name: str):
+        """ bekannte Instanz mit diesem Namen oder None """
+        if not name:
+            return None
+        return next((i for i in self.instances.values() if i.name == name), None)
 
     def own_port(self) -> int:
         """ Port dieser Instanz (Arg port, Standard 7070) """

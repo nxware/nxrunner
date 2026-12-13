@@ -189,8 +189,9 @@ class FederationTest(unittest.TestCase):
         inst = fed.instances['10.0.0.7:7071']
         self.assertEqual(inst.name, 'laptop')
         self.assertIsNotNone(inst.last_seen)
-        token = fed.codec.encode({'op': 'y'}, fed.keys['key1'], issuer='x')
-        fed.handle_token(token, '192.168.178.78')
+        fed.instances['192.168.178.78:7070'].name = 'rpi4'
+        token = fed.codec.encode({'op': 'y'}, fed.keys['key1'], issuer='rpi4')
+        fed.handle_token(token, '172.31.80.1')
         self.assertEqual(len(fed.instances), 2)
         self.assertIsNotNone(fed.instances['192.168.178.78:7070'].last_seen)
 
