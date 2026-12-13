@@ -68,7 +68,7 @@ class FederationTest(unittest.TestCase):
 
     def test_expired_rejected(self):
         fed, _ = make_federation()
-        token = jwt.encode({'job': {'op': 'y'}, 'exp': int(time.time()) - 10, 'jti': 'a'}, 'geheim',
+        token = jwt.encode({'job': {'op': 'y'}, 'exp': int(time.time()) - 400, 'jti': 'a'}, 'geheim',
                            algorithm='HS256', headers={'kid': 'key1'})
         self.assertFalse(fed.handle_token(token)['success'])
 
@@ -200,6 +200,13 @@ class FederationTest(unittest.TestCase):
         token = TokenCodec({}).encode({'op': 'y'}, FederationKey('key1', secret='falsch'), port=7071)
         fed.handle_token(token, '10.0.0.8')
         self.assertNotIn('10.0.0.8:7071', fed.instances)
+
+    def test_clock_skew_tolerated(self):
+        fed, _ = make_federation()
+        now = int(time.time())
+        token = jwt.encode({'job': {'op': 'y'}, 'iat': now + 120, 'exp': now + 180, 'jti': 'skew'}, 'geheim',
+                           algorithm='HS256', headers={'kid': 'key1'})
+        self.assertTrue(fed.handle_token(token)['success'])
 
 class DeploymentsFederationTest(unittest.TestCase):
 

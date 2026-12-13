@@ -46,6 +46,7 @@ from nwebclient import web as w
 from nwebclient.runner import op
 
 TOKEN_TTL = 60
+CLOCK_LEEWAY = 300  # Sekunden Toleranz fuer abweichende Uhren der Instanzen (iat/exp)
 DEFAULT_INTERVAL = 3267
 V4_KEY = 'v4'
 
@@ -243,10 +244,11 @@ class TokenCodec:
         if key is None:
             raise ValueError(f"Unbekannter Schluessel {kid}")
         try:
-            claims = jwt.decode(token, key.verify_key(), algorithms=[key.algorithm], options={'require': ['exp', 'jti']})
+            claims = jwt.decode(token, key.verify_key(), algorithms=[key.algorithm], options={'require': ['exp', 'jti']},
+                                leeway=CLOCK_LEEWAY)
         except jwt.PyJWTError as e:
             raise ValueError(f"Token ungueltig: {e}")
-        self.check_replay(claims['jti'], claims['exp'])
+        self.check_replay(claims['jti'], claims['exp'] + CLOCK_LEEWAY)
         return self.job_of(claims, key, require_crypt), claims
 
     @staticmethod
