@@ -1,12 +1,14 @@
 # /api/nxj – signierte Jobs zwischen Instanzen
 
-Runner: `nxrunner.federation:Federation` (Config-Schluessel `ferderation` oder `federation`).
+Runner: `nxrunner.federation:Federation` Entry-Point `federation`.
+Der Abschnitt in den Args hat als Schluessel den Typ des Runners (Name unter `runners`); fehlt er, gelten
+Standardwerte. Ohne `keys` wird `V4_INNER_SECRET` als Schluessel `v4_inner_secret` genutzt, wenn vorhanden.
 
 ```yaml
 runners:
-  ferderation: nxrunner.federation:Federation
+  federation: nxrunner.federation:Federation
 
-ferderation:
+federation:
   interval: 3267             # Sekunden zwischen den Abgleichen der Federated-Runner
   require_crypt: false       # eingehend nur verschluesselte Jobs annehmen
   instances:

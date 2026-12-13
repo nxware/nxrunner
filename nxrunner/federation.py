@@ -3,15 +3,15 @@ Federation: Jobs zwischen nxrunner-Instanzen austauschen, abgesichert per JWT
 
     Config (z.B. /home/pi/nx.d/federation.yml):
         runners:
-          ferderation: nxrunner.federation:Federation
+          federation: nxrunner.federation:Federation   # oder per Entry-Point: federation
 
-        ferderation:                  # alternativ federation
+        federation:                   # Schluessel = Typ des Runners (Name unter runners); fehlt er: Standardwerte
           require_crypt: false        # eingehende Jobs muessen verschluesselt sein
           instances:
             - host: 192.168.178.78
               port: 7070
               require_crypt: false    # Jobs an diese Instanz verschluesseln
-          keys:
+          keys:                       # ohne keys: V4_INNER_SECRET, wenn vorhanden
             key1:
               type: v4_inner_secret   # HS256 mit V4_INNER_SECRET (nweb.yml, siehe ../n-py)
             key2:
@@ -25,9 +25,9 @@ Federation: Jobs zwischen nxrunner-Instanzen austauschen, abgesichert per JWT
     Token als Form-/JSON-Feld token oder Header "Authorization: Bearer <jwt>". Details: docs/NXJ.md
 
     Job:
-        {"type": "ferderation", "op": "call", "instance": "192.168.178.78:7070", "job": "{\"type\": \"nx\"}"}
-        {"type": "ferderation", "op": "ping", "instance": "192.168.178.78:7070"}
-        {"type": "ferderation", "op": "instances"}
+        {"type": "federation", "op": "call", "instance": "192.168.178.78:7070", "job": "{\"type\": \"nx\"}"}
+        {"type": "federation", "op": "ping", "instance": "192.168.178.78:7070"}
+        {"type": "federation", "op": "instances"}
 """
 import base64
 import hashlib
@@ -46,8 +46,8 @@ from nwebclient import web as w
 from nwebclient.runner import op
 
 TOKEN_TTL = 60
-CONFIG_KEYS = ('ferderation', 'federation')
 DEFAULT_INTERVAL = 3267
+V4_KEY = 'v4_inner_secret'
 
 
 class FederationKey:
@@ -292,20 +292,25 @@ class Federation(r.BaseJobExecutor):
       Jobs signiert an andere Instanzen senden und ueber /api/nxj annehmen
     """
 
-    TYPE = 'ferderation'
-
     def __init__(self, type=None, args: u.Args = None, config=None, start=True):
-        super().__init__(type or self.TYPE)
+        """
+        :param type: Typ des Runners, zugleich Schluessel des Abschnitts in den Args (Standard federation)
+        :param config: Konfiguration statt des Abschnitts aus den Args
+        """
+        super().__init__(type or 'federation')
         self.args = args
         self.config = config if config is not None else self.read_config()
         self.keys = self.load_keys(self.config.get('keys') or {})
         self.codec = TokenCodec(self.keys)
         self.instances = {}
         for entry in self.config.get('instances') or []:
-            self.add_instance(Instance(**entry))
+            try:
+                self.add_instance(Instance(**entry))
+            except (TypeError, ValueError) as e:
+                self.error(f"Instanz ungueltig: {entry!r} ({e})")
         self.require_crypt = as_bool(self.config.get('require_crypt', False))
-        self.sync = True
         self.interval = int(self.config.get('interval', DEFAULT_INTERVAL) or DEFAULT_INTERVAL)
+        self.sync = True
         self.define_vars('require_crypt', 'interval', 'sync')
         if start:
             self.periodic(self.interval, self.federate, daemon=True)
@@ -315,24 +320,28 @@ class Federation(r.BaseJobExecutor):
     # ------------------------------------------------------------------
 
     def read_config(self) -> dict:
+        """ Abschnitt mit dem Typ des Runners als Schluessel, fehlt er: leere Konfiguration """
         args = self.args
         if args is None or not hasattr(args, 'get'):
             args = u.Args()
-        for key in CONFIG_KEYS:
-            value = args.get(key, None)
-            if isinstance(value, str) and value.strip()[:1] == '{':
-                value = json.loads(value)
-            if isinstance(value, dict):
-                return value
-        return {}
+        value = args.get(self.type, None)
+        if isinstance(value, str) and value.strip()[:1] == '{':
+            value = json.loads(value)
+        return value if isinstance(value, dict) else {}
 
     def load_keys(self, entries: dict) -> dict:
+        """ konfigurierte Schluessel; ohne Schluessel wird V4_INNER_SECRET genutzt, wenn vorhanden """
         keys = {}
         for name, entry in entries.items():
             try:
                 keys[str(name)] = make_key(name, entry, resolve=self.find_runner)
             except Exception as e:
                 self.error(f"Schluessel {name} nicht geladen: {e}")
+        if not entries:
+            try:
+                keys[V4_KEY] = FederationKey(V4_KEY, type='v4_inner_secret')
+            except ValueError:
+                pass  # kein V4_INNER_SECRET: keine Schluessel, /api/nxj lehnt alles ab
         return keys
 
     def find_runner(self, name):

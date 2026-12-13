@@ -165,6 +165,23 @@ class FederationTest(unittest.TestCase):
         self.assertIn('Einstellungen', str(html))
         self.assertIn('Abschalten', str(html))
 
+    def test_config_by_type(self):
+        args = {'meinfed': {'instances': [{'host': '10.0.0.1', 'port': 7000}],
+                           'keys': {'k': {'type': 'v4_inner_secret', 'secret': 'x' * 32}}}}
+        self.assertEqual(Federation(args=args, start=False).instances, {})
+        fed = Federation(type='meinfed', args=args, start=False)
+        self.assertIn('10.0.0.1:7000', fed.instances)
+        self.assertEqual(list(fed.keys), ['k'])
+
+    def test_default_v4_key(self):
+        from unittest import mock
+        with mock.patch('nxrunner.federation.v4_inner_secret', return_value='s' * 32):
+            fed = Federation(config={}, start=False)
+        self.assertEqual(list(fed.keys), ['v4_inner_secret'])
+        with mock.patch('nxrunner.federation.v4_inner_secret', side_effect=ValueError('fehlt')):
+            fed = Federation(config={}, start=False)
+        self.assertEqual(fed.keys, {})
+
 class DeploymentsFederationTest(unittest.TestCase):
 
     def make(self, send_to=None, remote=None):
