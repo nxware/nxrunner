@@ -213,12 +213,13 @@ class DeploymentsFederationTest(unittest.TestCase):
 
     def test_merge_new_and_newer(self):
         remote = {'success': True, 'send_to': False, 'hosts': [
-            {'host': 'h1', 'ssh': 'pi@h1', 'mobile': True, 'remote': True, 'info': {'checked': 10}},
+            {'host': 'h1', 'ssh': 'pi@h1', 'mobile': True, 'remote': False, 'info': {'checked': 10}},
             {'host': 'h2', 'ssh': None, 'mobile': False, 'remote': True, 'info': {'checked': 5}}]}
         dep, fed, inst = self.make(remote=remote)
         dep.hostdb.save('h2', remote=True, info={'checked': 7})
         dep.on_federated_instance(fed, inst)
         self.assertEqual(dep.hostdb.get('h1')['ssh'], 'pi@h1')
+        self.assertIn('h1', dep.hosts())
         self.assertEqual(dep.hostdb.get('h2')['info'], {'checked': 7})
 
     def test_skip_send_to(self):

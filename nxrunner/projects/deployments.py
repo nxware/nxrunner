@@ -615,8 +615,9 @@ class Deployments(NWebDB, Federated, r.BaseJobExecutor):
                 continue
             local = self.hostdb.get(host)
             if not local:
-                self.hostdb.save(host, ssh=row.get('ssh'), mobile=as_bool(row.get('mobile')),
-                                 remote=as_bool(row.get('remote')), info=row.get('info') or {})
+                # remote: wie per send eingetragen, sonst nur sichtbar, wenn der Host auch in den Args steht
+                self.hostdb.save(host, ssh=row.get('ssh'), mobile=as_bool(row.get('mobile')), remote=True,
+                                 info=row.get('info') or {})
             elif self.info_checked(row) > self.info_checked(local):
                 self.hostdb.save(host, info=row.get('info') or {})
             else:
