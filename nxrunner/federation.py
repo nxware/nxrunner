@@ -47,7 +47,7 @@ from nwebclient.runner import op
 
 TOKEN_TTL = 60
 DEFAULT_INTERVAL = 3267
-V4_KEY = 'v4_inner_secret'
+V4_KEY = 'v4'
 
 
 class FederationKey:

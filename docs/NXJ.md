@@ -2,7 +2,7 @@
 
 Runner: `nxrunner.federation:Federation` Entry-Point `federation`.
 Der Abschnitt in den Args hat als Schluessel den Typ des Runners (Name unter `runners`); fehlt er, gelten
-Standardwerte. Ohne `keys` wird `V4_INNER_SECRET` als Schluessel `v4_inner_secret` genutzt, wenn vorhanden.
+Standardwerte. Ohne `keys` wird `V4_INNER_SECRET` als Schluessel `v4` genutzt, wenn vorhanden.
 
 ```yaml
 runners:

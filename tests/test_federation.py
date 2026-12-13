@@ -177,7 +177,7 @@ class FederationTest(unittest.TestCase):
         from unittest import mock
         with mock.patch('nxrunner.federation.v4_inner_secret', return_value='s' * 32):
             fed = Federation(config={}, start=False)
-        self.assertEqual(list(fed.keys), ['v4_inner_secret'])
+        self.assertEqual(list(fed.keys), ['v4'])
         with mock.patch('nxrunner.federation.v4_inner_secret', side_effect=ValueError('fehlt')):
             fed = Federation(config={}, start=False)
         self.assertEqual(fed.keys, {})
