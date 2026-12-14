@@ -41,8 +41,9 @@ PACKET_LEVEL = {PACKET_OK: 0, PACKET_WARN: 1, PACKET_ERROR: 2}
 PRIVATE_PORT = 256
 TEXT_PORT = 1  # TEXT_MESSAGE_APP
 PORT_NAMES = {'TEXT_MESSAGE_APP': TEXT_PORT, 'PRIVATE_APP': PRIVATE_PORT}
-MAX_PAYLOAD = 227                   # 233 Byte Data-Protobuf (DATA_PAYLOAD_LEN) abzueglich Portnummer und Laengenfeld
-                                    # Obergrenze; manche Firmware funkt so grosse Pakete nicht -> max_payload, size_test
+DATA_PAYLOAD_LEN = 233              # Byte fuer das ganze Data-Protobuf (Meshtastic-Firmware)
+MAX_PAYLOAD = 225                   # davon ab: Portnummer (3), Laengenfeld (3) und bitfield (2, setzt neuere Firmware);
+                                    # 227 Byte werden ohne Fehlermeldung nicht gesendet (gemessen mit size_test)
 
 JOB_PORT = PRIVATE_PORT
 JOB_MAGIC = b'nJ'
@@ -67,7 +68,7 @@ IMAGE_MAX_EDGE = 600
 MAX_IMAGES = 10                     # gemerkte gesendete/empfangene Bilder
 
 TEST_MAGIC = b'nT'                   # Groessentest: Kennung, 2 Byte Laenge, Fuellbytes
-TEST_SIZES = (50, 100, 150, 180, 200, 210, 215, 220, 225, 227)
+TEST_SIZES = (50, 100, 150, 200, 220, 223, 224, 225, 226, 227)
 
 
 def deflate(data: bytes) -> bytes:
@@ -106,7 +107,7 @@ def image_fragment(img_id: int, jpeg: bytes, idx: int, count: int, chunk: int = 
 
 def size_test_packet(size: int) -> bytes:
     """ Paket fuer den Groessentest: genau size Byte, die Laenge steht im Paket """
-    size = max(len(TEST_MAGIC) + 2, min(int(size), MAX_PAYLOAD))
+    size = max(len(TEST_MAGIC) + 2, min(int(size), DATA_PAYLOAD_LEN))
     head = TEST_MAGIC + struct.pack('<H', size)
     return head + bytes(i % 251 for i in range(size - len(head)))
 
@@ -180,13 +181,13 @@ class MeshtasticBot(r.BaseJobExecutor):
         :param max_age: s, aeltere Nachrichten (Fernet-Zeitstempel des Senders) werden verworfen, None = aus
         :param fragment_delay: s Pause zwischen den Paketen einer Nachricht
         :param image_quality: JPEG-Qualitaet fuer Bilder, 1-95
-        :param max_image_fragments: maximale Pakete je Bild (je 218 Byte), die Qualitaet wird notfalls gesenkt
+        :param max_image_fragments: maximale Pakete je Bild (je 216 Byte), die Qualitaet wird notfalls gesenkt
         Jobs und Bilder laufen auf Port 256 (PRIVATE_APP), getrennt durch die Kennung nJ bzw. nI.
         :param image_resend_timeout: s ohne neues Paket, nach denen ein unvollstaendiges Bild geprueft wird
         :param image_min_complete: Anteil des lueckenlosen Anfangs (0-1), ab dem nichts nachgefordert wird
         :param image_max_rounds: maximale Nachforderungen je Bild (Empfaenger) bzw. je Bild und Anfrager (Sender)
         :param automations_file: JSON-Datei fuer die Automations (periodische Nachrichten), None = nur im Speicher
-        :param max_payload: Byte je Paket auf Port 256 (hoechstens 227); kleiner waehlen, wenn grosse Pakete nicht
+        :param max_payload: Byte je Paket auf Port 256 (hoechstens 225); kleiner waehlen, wenn grosse Pakete nicht
                             ankommen, die Grenze misst op size_test. Empfaenger brauchen keine Einstellung.
         """
         super().__init__('mb')

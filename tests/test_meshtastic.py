@@ -50,7 +50,7 @@ class FakeIface:
         self.texts.append((text, destinationId))
 
     def sendData(self, data, destinationId='^all', portNum=None, **kw):
-        assert len(data) <= m.MAX_PAYLOAD, len(data)
+        assert len(data) <= m.MAX_PAYLOAD or data.startswith(m.TEST_MAGIC), len(data)
         self.sent.append(bytes(data))
         sent = types.SimpleNamespace(id=1000 * self.num + len(self.sent))   # wie MeshPacket der Bibliothek
         if self.drop:
@@ -467,7 +467,7 @@ class MeshImageTestCase(unittest.TestCase):
     def test_size_test(self):
         res = self.a.execute(dict(type='mb', op='size_test', sizes='60, 227,300', delay=0))
         self.assertTrue(res['success'], res)
-        self.assertEqual([60, 227, 227], res['sizes'])
+        self.assertEqual([60, 227, 233], res['sizes'])
         self.assertTrue(wait_for(lambda: len(self.b.packet_log) == 3))
         self.assertEqual(['Größentest'] * 3, [e['kind'] for e in self.b.packet_log])
         self.assertIn('60 Byte angekommen', self.b.packet_log[-1]['notes'])

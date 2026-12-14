@@ -31,7 +31,7 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | `image_min_complete` | 0.9 | Anteil des lückenlosen Anfangs, ab dem nichts nachgefordert wird |
 | `image_max_rounds` | 3 | maximale Nachforderungen je Bild (Empfänger) bzw. je Bild und Anfrager (Sender) |
 | `automations_file` | – | JSON-Datei für die Automations (periodische Nachrichten), ohne Angabe nur im Speicher |
-| `max_payload` | 227 | Byte je Paket auf Port 256 beim Senden (höchstens 227), siehe [Größentest](#größentest) |
+| `max_payload` | 225 | Byte je Paket auf Port 256 beim Senden (höchstens 225), siehe [Größentest](#größentest) |
 
 > Der Typ hieß früher `meshtastic`. Bestehende Konfigurationen und Jobs mit `type: meshtastic` auf `mb` umstellen.
 
@@ -99,15 +99,16 @@ einer **2-Byte-Kennung**:
 | `nI` | `6e 49` | Bildpaket oder Nachforderung |
 | `nT` | `6e 54` | Größentest: 2 Byte Länge, Füllbytes |
 
-Pakete ohne eine dieser Kennungen werden ignoriert. Nutzbar sind je Paket **227 Byte**: Meshtastic erlaubt
-233 Byte für das ganze Data-Protobuf, davon gehen Portnummer und Längenfeld ab.
+Pakete ohne eine dieser Kennungen werden ignoriert. Nutzbar sind je Paket **225 Byte**: Meshtastic erlaubt
+233 Byte für das ganze Data-Protobuf, davon gehen Portnummer (3), Längenfeld (3) und das Feld `bitfield` (2) ab,
+das neuere Firmware an jedes Paket hängt. Pakete mit 226 oder 227 Byte verwirft die Firmware ohne Fehlermeldung.
 
 ### Größentest
 
-Nicht jede Firmware funkt so große Pakete: Ein M5STACK_C6L als Sender hat Pakete mit 227 Byte nicht gesendet
-(kein Routing-Fehler, `numPacketsTx` stieg nicht), kleine Pakete wie Texte, Nachforderungen oder das kurze letzte
-Bildpaket kamen an. Die Grenze misst der Größentest auf der Seite Pakete (`op: size_test`, `sizes`, `delay`):
-Der Sender schickt Pakete verschiedener Größe (Standard 50–227 Byte, 3 s Pause), der Empfänger zeigt die
+Bis Dezember 2026 waren 227 Byte eingestellt: Ein M5STACK_C6L als Sender hat diese Pakete nicht gesendet
+(kein Routing-Fehler, `numPacketsTx` stieg nicht), nur Texte, Nachforderungen und das kurze letzte Bildpaket kamen an.
+Der Größentest ergab 225 Byte als Grenze. Für andere Firmware misst sie der Größentest auf der Seite Pakete (`op: size_test`, `sizes`, `delay`):
+Der Sender schickt Pakete verschiedener Größe (Standard 50–227 Byte, höchstens 233, 3 s Pause), der Empfänger zeigt die
 angekommenen im Paket-Log als „Größentest“. Die größte angekommene Größe als `max_payload` beim **Sender**
 eintragen; Empfänger setzen Bilder und Jobs unabhängig von der Paketgröße zusammen.
 
@@ -120,10 +121,10 @@ Job-JSON (kompakt)
   -> raw deflate (zlib ohne Header/Prüfsumme)
   -> CryptRunner op=encrypt_file (Fernet: AES-128-CBC + HMAC-SHA256, mit Zeitstempel)
   -> Fernet-Token als Binärdaten (Base64 wird für die Funkstrecke entfernt)
-  -> in Pakete zu je max. 220 Byte Nutzdaten zerlegt, jedes mit Kennung und 5 Byte Header
+  -> in Pakete zu je max. 218 Byte Nutzdaten zerlegt, jedes mit Kennung und 5 Byte Header
 ```
 
-Paket (max. 227 Byte):
+Paket (max. 225 Byte):
 
 | Byte | Feld | |
 |---|---|---|
@@ -179,7 +180,7 @@ kann: deren Vorschau zeigt während der Übertragung die oberen Zeilen statt ein
 3. Würde das Bild mehr als `max_image_fragments` Pakete brauchen, wird die Qualität schrittweise gesenkt.
 4. Die JPEG wird **der Reihe nach** in Pakete zerlegt und im Hintergrund gesendet (Pause `fragment_delay`).
 
-Paket (max. 227 Byte):
+Paket (max. 225 Byte):
 
 | Byte | Feld | |
 |---|---|---|
@@ -188,7 +189,7 @@ Paket (max. 227 Byte):
 | 3–4 | Bild-ID | zufällig, little endian |
 | 5–6 | Index | 0 … Anzahl−1 |
 | 7–8 | Anzahl | Pakete dieses Bildes |
-| 9… | Daten | bis 218 Byte der JPEG |
+| 9… | Daten | bis 216 Byte der JPEG |
 
 ### Empfangen
 
@@ -209,7 +210,7 @@ den **lückenlosen Anfang** (nur der ist für die progressive JPEG nutzbar):
   schickt genau diese erneut, nur an den Anfrager. Danach beginnt die Wartezeit von vorn;
 - nach `image_max_rounds` Nachforderungen ohne Erfolg gilt das Bild als *unvollständig*.
 
-Nachforderung (max. 227 Byte):
+Nachforderung (max. 225 Byte):
 
 | Byte | Feld | |
 |---|---|---|
