@@ -24,7 +24,7 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | `host` | – | IP/Hostname eines Knotens mit WLAN (TCP-Port 4403) |
 | `max_fragments` | 16 | maximale Pakete je Nachricht (Job oder Ergebnis) |
 | `max_age` | 600 | Sekunden, ältere Nachrichten werden verworfen, `None` = keine Prüfung |
-| `fragment_delay` | 0.5 | Sekunden Pause zwischen den Paketen einer Nachricht (auch bei Bildern) |
+| `fragment_delay` | 3.0 | Sekunden Pause zwischen den Paketen einer Nachricht (auch bei Bildern); ein volles Paket braucht auf LongFast ca. 2,5 s Funkzeit, bei kürzerer Pause läuft die Sendewarteschlange des Funkmoduls ohne Fehlermeldung über |
 | `image_quality` | 30 | JPEG-Qualität für Bilder (1–95) |
 | `max_image_fragments` | 200 | maximale Pakete je Bild, sonst wird die Qualität in 5er-Schritten bis 10 gesenkt |
 | `image_resend_timeout` | 20 | Sekunden ohne neues Bildpaket, danach prüft der Empfänger, ob er nachfordert |
@@ -111,6 +111,10 @@ Der Größentest ergab 225 Byte als Grenze. Für andere Firmware misst sie der G
 Der Sender schickt Pakete verschiedener Größe (Standard 50–227 Byte, höchstens 233, 3 s Pause), der Empfänger zeigt die
 angekommenen im Paket-Log als „Größentest“. Die größte angekommene Größe als `max_payload` beim **Sender**
 eintragen; Empfänger setzen Bilder und Jobs unabhängig von der Paketgröße zusammen.
+
+**Direktnachrichten** (Ziel `!id` statt `^all`, auch Job-Ergebnisse) verschlüsselt neuere Firmware zusätzlich per
+PKI mit dem Schlüssel des Empfängers; das kostet 12 Byte, 225-Byte-Pakete lehnt sie mit `TOO_LARGE` ab. Für
+Direktnachrichten nutzt der Bot daher 12 Byte weniger je Paket (213 Byte).
 
 ## Jobs (Kennung `nJ`)
 
@@ -207,7 +211,8 @@ den **lückenlosen Anfang** (nur der ist für die progressive JPEG nutzbar):
 - mindestens `image_min_complete` (Standard 90 %): das Bild gilt als *ausreichend*, es wird nichts
   nachgefordert (z. B. wenn nur die letzten, feinsten Details fehlen);
 - weniger: der Empfänger schickt dem Sender eine Nachforderung mit allen fehlenden Paketen, der Sender
-  schickt genau diese erneut, nur an den Anfrager. Danach beginnt die Wartezeit von vorn;
+  schickt genau diese erneut: bei einem Bild an `^all` wieder an alle (volle Paketgröße, andere Empfänger
+  profitieren mit), sonst nur an den Anfrager. Danach beginnt die Wartezeit von vorn;
 - nach `image_max_rounds` Nachforderungen ohne Erfolg gilt das Bild als *unvollständig*.
 
 Nachforderung (max. 225 Byte):
@@ -233,8 +238,8 @@ Gemessen bei 600 × 450 px und Qualität 30:
 | Verlauf mit starkem Rauschen (Testbild) | 4 398 | 21 |
 
 Detailreiche Fotos dürften deutlich größer werden (nicht gemessen). Bei Qualität 50 verdoppelt sich die
-Größe ungefähr (Testbild: 8 917 Byte, 41 Pakete). Mit `fragment_delay=0.5` dauern 21 Pakete mindestens 10 s,
-dazu kommt die Sendezeit des LoRa-Presets.
+Größe ungefähr (Testbild: 8 917 Byte, 41 Pakete). Mit `fragment_delay=3` dauern 21 Pakete gut 1 min;
+schneller geht es auf LongFast ohnehin nicht, weil jedes volle Paket ca. 2,5 s Funkzeit braucht.
 
 Bilder werden **nicht verschlüsselt** (nur die Kanalverschlüsselung von Meshtastic greift), damit jedes
 Paket für sich verwertbar bleibt. Gesendete und empfangene Bilder liegen nur im Speicher (die letzten 10).

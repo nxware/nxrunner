@@ -44,6 +44,8 @@ PORT_NAMES = {'TEXT_MESSAGE_APP': TEXT_PORT, 'PRIVATE_APP': PRIVATE_PORT}
 DATA_PAYLOAD_LEN = 233              # Byte fuer das ganze Data-Protobuf (Meshtastic-Firmware)
 MAX_PAYLOAD = 225                   # davon ab: Portnummer (3), Laengenfeld (3) und bitfield (2, setzt neuere Firmware);
                                     # 227 Byte werden ohne Fehlermeldung nicht gesendet (gemessen mit size_test)
+PKC_OVERHEAD = 12                   # Direktnachrichten verschluesselt die Firmware per PKI (Nonce + Tag), sonst TOO_LARGE
+BROADCAST = ('^all', '!ffffffff', 0xffffffff, None, '')
 
 JOB_PORT = PRIVATE_PORT
 JOB_MAGIC = b'nJ'
@@ -173,13 +175,14 @@ class MeshtasticBot(r.BaseJobExecutor):
             39: 0x8000000000, 40: 0x10000000000, 41: 0x20000000000, 42: 0x40000000000, 43: 0x80000000000,
             44: 0x100000000000}
 
-    def __init__(self, host=None, port=None, max_fragments=16, max_age=600, fragment_delay=0.5,
+    def __init__(self, host=None, port=None, max_fragments=16, max_age=600, fragment_delay=3.0,
                  image_quality=30, max_image_fragments=200, image_resend_timeout=20, image_min_complete=0.9,
                  image_max_rounds=3, automations_file=None, max_payload=MAX_PAYLOAD):
         """
         :param max_fragments: maximale Pakete je Nachricht (Job oder Ergebnis)
         :param max_age: s, aeltere Nachrichten (Fernet-Zeitstempel des Senders) werden verworfen, None = aus
-        :param fragment_delay: s Pause zwischen den Paketen einer Nachricht
+        :param fragment_delay: s Pause zwischen den Paketen einer Nachricht; ein volles Paket braucht auf LongFast ca.
+                               2,5 s Funkzeit, bei kuerzerer Pause laeuft die Sendewarteschlange ueber (ohne Fehler)
         :param image_quality: JPEG-Qualitaet fuer Bilder, 1-95
         :param max_image_fragments: maximale Pakete je Bild (je 216 Byte), die Qualitaet wird notfalls gesenkt
         Jobs und Bilder laufen auf Port 256 (PRIVATE_APP), getrennt durch die Kennung nJ bzw. nI.
@@ -631,7 +634,7 @@ class MeshtasticBot(r.BaseJobExecutor):
         except Exception as e:
             return self.fail(str(e))
         msg_id = secrets.randbits(16)
-        frags = split_fragments(token, msg_id, self.fragment_chunk)
+        frags = split_fragments(token, msg_id, self.chunk_for(dest, self.fragment_chunk))
         if len(frags) > self.max_fragments:
             return self.fail(f"Nachricht zu gross: {len(frags)} Pakete, erlaubt {self.max_fragments}",
                              fragments=len(frags))
@@ -646,6 +649,15 @@ class MeshtasticBot(r.BaseJobExecutor):
         threading.Thread(target=self._send_fragments, args=(frags, dest, JOB_PORT, None, entry, label),
                          daemon=True).start()
         return self.success(id=msg_id, fragments=len(frags), size=len(token))
+
+    @staticmethod
+    def is_broadcast(dest) -> bool:
+        return dest in BROADCAST
+
+    @classmethod
+    def chunk_for(cls, dest, chunk: int) -> int:
+        """ Nutzdaten je Paket: Direktnachrichten sind wegen der PKI-Verschluesselung 12 Byte kleiner """
+        return chunk if cls.is_broadcast(dest) else chunk - PKC_OVERHEAD
 
     def _send_fragments(self, frags, dest, port=JOB_PORT, progress=None, track=None, label='', delay=None):
         """
@@ -684,7 +696,7 @@ class MeshtasticBot(r.BaseJobExecutor):
                                           max_bytes=self.max_image_fragments * self.image_chunk)
         except Exception as e:
             return self.fail(f"Bild nicht lesbar: {e}")
-        chunk = self.image_chunk
+        chunk = self.chunk_for(dest, self.image_chunk)
         count = -(-len(jpeg) // chunk)
         if count > self.max_image_fragments:
             return self.fail(f"Bild zu gross: {count} Pakete, erlaubt {self.max_image_fragments}")
@@ -827,7 +839,8 @@ class MeshtasticBot(r.BaseJobExecutor):
             frags = [image_fragment(img_id, entry['jpeg'], i, count, entry.get('chunk', IMAGE_DATA)) for i in indices]
         self.info(f"Sende {len(frags)} Pakete von Bild {img_id} erneut an {packet.get('fromId')}")
         threading.Thread(target=self._send_fragments,
-                         args=(frags, requester, IMAGE_PORT, None, entry, f"Bild {img_id} (nachgesendet)"),
+                         args=(frags, '^all' if self.is_broadcast(entry['dest']) else requester, IMAGE_PORT, None,
+                               entry, f"Bild {img_id} (nachgesendet)"),
                          daemon=True).start()
 
     @staticmethod

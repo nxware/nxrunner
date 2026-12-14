@@ -39,6 +39,7 @@ class FakeIface:
         self.isConnected.set()
         self.nodes = {}
         self.sent = []
+        self.dests = []
         self.drop = False
         self.closed = False
         self.texts = []
@@ -52,6 +53,7 @@ class FakeIface:
     def sendData(self, data, destinationId='^all', portNum=None, **kw):
         assert len(data) <= m.MAX_PAYLOAD or data.startswith(m.TEST_MAGIC), len(data)
         self.sent.append(bytes(data))
+        self.dests.append(destinationId)
         sent = types.SimpleNamespace(id=1000 * self.num + len(self.sent))   # wie MeshPacket der Bibliothek
         if self.drop:
             return sent
@@ -475,6 +477,24 @@ class MeshImageTestCase(unittest.TestCase):
         p = base.Page()
         self.b.part_packets(p)
         self.assertIn('Größentest senden', str(p))
+
+    def test_direct_message_smaller(self):
+        # Direktnachrichten verschluesselt die Firmware zusaetzlich per PKI: 12 Byte weniger je Paket
+        res = self.a.send_image(make_photo(), dest=2)
+        self.assertTrue(wait_for(lambda: self.a.sent_images[res['id']]['sent'] == res['fragments']))
+        self.assertEqual(m.MAX_PAYLOAD - m.PKC_OVERHEAD, max(len(f) for f in self.ia.sent))
+        self.ia.sent.clear()
+        res = self.a.send_image(make_photo(), dest='^all')
+        self.assertTrue(wait_for(lambda: self.a.sent_images[res['id']]['sent'] == res['fragments']))
+        self.assertEqual(m.MAX_PAYLOAD, max(len(f) for f in self.ia.sent))
+
+    def test_broadcast_resend_to_all(self):
+        self.b.image_resend_timeout = 0.3
+        self.lossy(lambda idx, n: idx in (1, 2) and n == 1)
+        res = self.a.send_image(make_photo(), dest='^all')
+        self.assertTrue(wait_for(lambda: self.image_entry() is not None and self.image_entry()['done']))
+        self.assertEqual(2, self.a.sent_images[res['id']]['resent'])
+        self.assertEqual({'^all'}, set(self.ia.dests))     # auch die Nachsendung geht an alle
 
     def test_text_message_listed(self):
         # echte Pakete enthalten zusaetzlich 'raw' (MeshPacket mit numerischem Port)
