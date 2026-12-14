@@ -454,6 +454,28 @@ class MeshImageTestCase(unittest.TestCase):
         self.a.part_images(p)
         self.assertIn('2 vom Funkmodul abgelehnt', str(p))
 
+    def test_max_payload(self):
+        self.a.max_payload = 120
+        self.a.image_chunk = 120 - len(m.IMAGE_MAGIC) - m.IMAGE_HEADER.size
+        res = self.a.send_image(make_photo(), dest=2)
+        self.assertTrue(wait_for(lambda: self.image_entry() is not None and self.image_entry()['done']))
+        self.assertTrue(all(len(f) <= 120 for f in self.ia.sent))
+        self.assertEqual(self.a.sent_images[res['id']]['jpeg'], self.b.image_data(self.image_entry()))
+        bot = m.MeshtasticBot(max_payload=500)
+        self.assertEqual(m.MAX_PAYLOAD, bot.max_payload)
+
+    def test_size_test(self):
+        res = self.a.execute(dict(type='mb', op='size_test', sizes='60, 227,300', delay=0))
+        self.assertTrue(res['success'], res)
+        self.assertEqual([60, 227, 227], res['sizes'])
+        self.assertTrue(wait_for(lambda: len(self.b.packet_log) == 3))
+        self.assertEqual(['Größentest'] * 3, [e['kind'] for e in self.b.packet_log])
+        self.assertIn('60 Byte angekommen', self.b.packet_log[-1]['notes'])
+        from nwebclient import base
+        p = base.Page()
+        self.b.part_packets(p)
+        self.assertIn('Größentest senden', str(p))
+
     def test_text_message_listed(self):
         # echte Pakete enthalten zusaetzlich 'raw' (MeshPacket mit numerischem Port)
         raw = types.SimpleNamespace(decoded=types.SimpleNamespace(portnum=1))

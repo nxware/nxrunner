@@ -42,6 +42,7 @@ PRIVATE_PORT = 256
 TEXT_PORT = 1  # TEXT_MESSAGE_APP
 PORT_NAMES = {'TEXT_MESSAGE_APP': TEXT_PORT, 'PRIVATE_APP': PRIVATE_PORT}
 MAX_PAYLOAD = 227                   # 233 Byte Data-Protobuf (DATA_PAYLOAD_LEN) abzueglich Portnummer und Laengenfeld
+                                    # Obergrenze; manche Firmware funkt so grosse Pakete nicht -> max_payload, size_test
 
 JOB_PORT = PRIVATE_PORT
 JOB_MAGIC = b'nJ'
@@ -65,6 +66,9 @@ MAX_RESEND_RANGES = (MAX_PAYLOAD - len(IMAGE_MAGIC) - RESEND_HEADER.size) // RES
 IMAGE_MAX_EDGE = 600
 MAX_IMAGES = 10                     # gemerkte gesendete/empfangene Bilder
 
+TEST_MAGIC = b'nT'                   # Groessentest: Kennung, 2 Byte Laenge, Fuellbytes
+TEST_SIZES = (50, 100, 150, 180, 200, 210, 215, 220, 225, 227)
+
 
 def deflate(data: bytes) -> bytes:
     c = zlib.compressobj(9, zlib.DEFLATED, -15)
@@ -75,9 +79,9 @@ def inflate(data: bytes) -> bytes:
     return zlib.decompress(data, -15)
 
 
-def split_fragments(token: bytes, msg_id: int) -> list:
-    """ Nachricht in Pakete mit FRAGMENT_HEADER zerlegen """
-    chunks = [token[i:i + FRAGMENT_DATA] for i in range(0, len(token), FRAGMENT_DATA)] or [b'']
+def split_fragments(token: bytes, msg_id: int, chunk: int = FRAGMENT_DATA) -> list:
+    """ Nachricht in Pakete mit FRAGMENT_HEADER zerlegen, chunk = Nutzdaten je Paket """
+    chunks = [token[i:i + chunk] for i in range(0, len(token), chunk)] or [b'']
     if len(chunks) > 255:
         raise ValueError(f"Nachricht zu gross: {len(token)} Byte")
     return [JOB_MAGIC + FRAGMENT_HEADER.pack(PROTO_VERSION, msg_id, i, len(chunks)) + c
@@ -95,9 +99,16 @@ def to_ranges(indices) -> list:
     return ranges
 
 
-def image_fragment(img_id: int, jpeg: bytes, idx: int, count: int) -> bytes:
+def image_fragment(img_id: int, jpeg: bytes, idx: int, count: int, chunk: int = IMAGE_DATA) -> bytes:
     return (IMAGE_MAGIC + IMAGE_HEADER.pack(IMAGE_VERSION, img_id, idx, count)
-            + jpeg[idx * IMAGE_DATA:(idx + 1) * IMAGE_DATA])
+            + jpeg[idx * chunk:(idx + 1) * chunk])
+
+
+def size_test_packet(size: int) -> bytes:
+    """ Paket fuer den Groessentest: genau size Byte, die Laenge steht im Paket """
+    size = max(len(TEST_MAGIC) + 2, min(int(size), MAX_PAYLOAD))
+    head = TEST_MAGIC + struct.pack('<H', size)
+    return head + bytes(i % 251 for i in range(size - len(head)))
 
 
 def prepare_image(data: bytes, max_edge=IMAGE_MAX_EDGE, quality=30, max_bytes=None) -> tuple:
@@ -163,7 +174,7 @@ class MeshtasticBot(r.BaseJobExecutor):
 
     def __init__(self, host=None, port=None, max_fragments=16, max_age=600, fragment_delay=0.5,
                  image_quality=30, max_image_fragments=200, image_resend_timeout=20, image_min_complete=0.9,
-                 image_max_rounds=3, automations_file=None):
+                 image_max_rounds=3, automations_file=None, max_payload=MAX_PAYLOAD):
         """
         :param max_fragments: maximale Pakete je Nachricht (Job oder Ergebnis)
         :param max_age: s, aeltere Nachrichten (Fernet-Zeitstempel des Senders) werden verworfen, None = aus
@@ -175,6 +186,8 @@ class MeshtasticBot(r.BaseJobExecutor):
         :param image_min_complete: Anteil des lueckenlosen Anfangs (0-1), ab dem nichts nachgefordert wird
         :param image_max_rounds: maximale Nachforderungen je Bild (Empfaenger) bzw. je Bild und Anfrager (Sender)
         :param automations_file: JSON-Datei fuer die Automations (periodische Nachrichten), None = nur im Speicher
+        :param max_payload: Byte je Paket auf Port 256 (hoechstens 227); kleiner waehlen, wenn grosse Pakete nicht
+                            ankommen, die Grenze misst op size_test. Empfaenger brauchen keine Einstellung.
         """
         super().__init__('mb')
         self.iface = None
@@ -187,6 +200,9 @@ class MeshtasticBot(r.BaseJobExecutor):
         self._tracked = OrderedDict()           # Paket-ID -> dict(label, track), fuer Routing-Fehler
         self.receive_count = 0
         self.max_fragments = int(max_fragments)
+        self.max_payload = max(32, min(int(max_payload), MAX_PAYLOAD))
+        self.fragment_chunk = self.max_payload - len(JOB_MAGIC) - FRAGMENT_HEADER.size
+        self.image_chunk = self.max_payload - len(IMAGE_MAGIC) - IMAGE_HEADER.size
         self.max_age = max_age
         self.fragment_delay = float(fragment_delay)
         self.sent_jobs = OrderedDict()          # msg_id -> dict(time, dest, job, fragments, replies)
@@ -480,6 +496,10 @@ class MeshtasticBot(r.BaseJobExecutor):
         elif payload.startswith(IMAGE_MAGIC):
             entry['kind'] = 'Bild'
             note = self.receive_image_fragment(packet)
+        elif payload.startswith(TEST_MAGIC):
+            entry['kind'] = 'Größentest'
+            self.mark_packet(entry, PACKET_OK, f"{len(payload)} Byte angekommen")
+            note = None
         else:
             entry['kind'] = 'privat'
             note = f"unbekannte Kennung {payload[:2]!r}, ignoriert"
@@ -540,6 +560,27 @@ class MeshtasticBot(r.BaseJobExecutor):
             self.packet_errors = 0
         return self.success("Paket-Log geleert", ui_reload=True)
 
+    def execute_size_test(self, data):
+        """
+        Groessentest: Pakete verschiedener Groesse auf Port 256 senden. Der Empfaenger zeigt im Paket-Log,
+        welche angekommen sind (Art Groessentest); die groesste angekommene Groesse ist ein gutes max_payload.
+        sizes = Byte-Zahlen mit Komma, delay = s zwischen den Paketen (Standard 3, damit die Sendewarteschlange
+        des Funkmoduls nicht ueberlaeuft)
+        """
+        if not self.is_connected():
+            return self.fail("Nicht verbunden")
+        try:
+            sizes = [int(x) for x in str(data.get('sizes') or '').replace(' ', '').split(',') if x] or list(TEST_SIZES)
+            delay = float(3 if data.get('delay') in (None, '') else data['delay'])
+        except ValueError:
+            return self.fail("sizes: Zahlen mit Komma, delay: Sekunden")
+        frags = [size_test_packet(n) for n in sizes]
+        dest = data.get('dest') or '^all'
+        threading.Thread(target=self._send_fragments,
+                         args=(frags, dest, PRIVATE_PORT, None, None, "Größentest", delay), daemon=True).start()
+        return self.success(f"{len(frags)} Testpakete an {dest}: {', '.join(str(len(f)) for f in frags)} Byte, "
+                            f"Dauer ca. {round(len(frags) * delay)} s", sizes=[len(f) for f in frags])
+
     # --- Jobs ueber das Mesh (Port 256, Kennung nJ) ---------------------------------------------------
 
     def has_crypt(self) -> bool:
@@ -589,7 +630,7 @@ class MeshtasticBot(r.BaseJobExecutor):
         except Exception as e:
             return self.fail(str(e))
         msg_id = secrets.randbits(16)
-        frags = split_fragments(token, msg_id)
+        frags = split_fragments(token, msg_id, self.fragment_chunk)
         if len(frags) > self.max_fragments:
             return self.fail(f"Nachricht zu gross: {len(frags)} Pakete, erlaubt {self.max_fragments}",
                              fragments=len(frags))
@@ -605,16 +646,18 @@ class MeshtasticBot(r.BaseJobExecutor):
                          daemon=True).start()
         return self.success(id=msg_id, fragments=len(frags), size=len(token))
 
-    def _send_fragments(self, frags, dest, port=JOB_PORT, progress=None, track=None, label=''):
+    def _send_fragments(self, frags, dest, port=JOB_PORT, progress=None, track=None, label='', delay=None):
         """
+        :param delay: s Pause zwischen den Paketen, None = fragment_delay
         :param progress: dict, dessen Feld sent die Anzahl an das Funkmodul uebergebener Pakete bekommt
         :param track: dict, das abgelehnte Pakete (Routing-Fehler) gezaehlt bekommt, Standard progress
         :param label: Beschreibung der Nachricht fuer das Paket-Log, z.B. Bild 1234
         """
         track = progress if track is None else track
+        delay = self.fragment_delay if delay is None else float(delay)
         for i, frag in enumerate(frags):
-            if i > 0 and self.fragment_delay > 0:
-                time.sleep(self.fragment_delay)
+            if i > 0 and delay > 0:
+                time.sleep(delay)
             try:
                 sent = self.iface.sendData(frag, destinationId=dest, portNum=port)
                 self.track_packet(getattr(sent, 'id', None), f"{label} Paket {i + 1}/{len(frags)}", track)
@@ -637,16 +680,17 @@ class MeshtasticBot(r.BaseJobExecutor):
             return self.fail("Nicht verbunden")
         try:
             jpeg, size, q = prepare_image(data, quality=quality or self.image_quality,
-                                          max_bytes=self.max_image_fragments * IMAGE_DATA)
+                                          max_bytes=self.max_image_fragments * self.image_chunk)
         except Exception as e:
             return self.fail(f"Bild nicht lesbar: {e}")
-        count = -(-len(jpeg) // IMAGE_DATA)
+        chunk = self.image_chunk
+        count = -(-len(jpeg) // chunk)
         if count > self.max_image_fragments:
             return self.fail(f"Bild zu gross: {count} Pakete, erlaubt {self.max_image_fragments}")
         img_id = secrets.randbits(16)
-        frags = [image_fragment(img_id, jpeg, i, count) for i in range(count)]
+        frags = [image_fragment(img_id, jpeg, i, count, chunk) for i in range(count)]
         entry = dict(time=datetime.now(), dest=dest, jpeg=jpeg, size=size, quality=q, fragments=count, sent=0,
-                     resent=0, requests={})
+                     resent=0, requests={}, chunk=chunk)
         with self._lock:
             self.sent_images[img_id] = entry
             while len(self.sent_images) > MAX_IMAGES:
@@ -779,7 +823,7 @@ class MeshtasticBot(r.BaseJobExecutor):
                 indices.extend(range(start, min(start + n, count)))
             indices = sorted(set(indices))[:count]
             entry['resent'] += len(indices)
-            frags = [image_fragment(img_id, entry['jpeg'], i, count) for i in indices]
+            frags = [image_fragment(img_id, entry['jpeg'], i, count, entry.get('chunk', IMAGE_DATA)) for i in indices]
         self.info(f"Sende {len(frags)} Pakete von Bild {img_id} erneut an {packet.get('fromId')}")
         threading.Thread(target=self._send_fragments,
                          args=(frags, requester, IMAGE_PORT, None, entry, f"Bild {img_id} (nachgesendet)"),
@@ -1092,6 +1136,19 @@ class MeshtasticBot(r.BaseJobExecutor):
                 '' if e['size'] is None else f"{e['size']} B", signal, '' if e['hops'] is None else e['hops'],
                 status, details]
 
+    def part_size_test(self, p: base.Page):
+        """ Formular fuer op size_test """
+        p(w.tag('details', w.tag('summary', "Größentest (Paketgrenze des Funkmoduls messen)") +
+                w.div(f"Sendet Pakete verschiedener Größe auf Port {PRIVATE_PORT}. Auf dem Empfänger erscheinen "
+                      f"die angekommenen hier als Größentest; die größte angekommene Größe als max_payload "
+                      f"eintragen (aktuell {self.max_payload}).")))
+        p.form_input('dest', "Ziel (!id oder ^all)", id='mb_test_dest', value='^all')
+        p.form_input('sizes', "Größen (Byte)", id='mb_test_sizes', value=','.join(map(str, TEST_SIZES)))
+        p.form_input('delay', "Pause (s)", id='mb_test_delay', value='3')
+        p(self.action_btn_parametric("Größentest senden", dict(
+            type=self.type, op='size_test', dest='#mb_test_dest', sizes='#mb_test_sizes', delay='#mb_test_delay'),
+            hint="Testpakete senden; auf dem Empfänger unter Pakete prüfen, welche Größen ankommen"))
+
     def part_packets(self, p: base.Page, params={}):
         """ Log aller eingehenden Pakete, filter=errors zeigt nur fehlerhafte und verworfene """
         self.nav(p, "Pakete")
@@ -1108,6 +1165,7 @@ class MeshtasticBot(r.BaseJobExecutor):
               self.action_btn({'type': self.type, 'op': 'clear_packets', 'title': "Leeren"},
                               hint="Paket-Log leeren"))
             shown = bad if only_errors else entries
+            self.part_size_test(p)
             if not shown:
                 p(w.alert_info("Keine fehlerhaften Pakete." if only_errors else "Noch keine Pakete empfangen."))
                 return
@@ -1170,7 +1228,8 @@ class MeshtasticBot(r.BaseJobExecutor):
         self.nav(p, "Bilder")
         with p.section(h="Bild senden"):
             p.div(f"Das Bild wird auf {IMAGE_MAX_EDGE} px (längste Kante) verkleinert, als progressive JPEG "
-                  f"stark komprimiert und in Paketen zu {IMAGE_DATA} Byte über Port {IMAGE_PORT} gesendet.")
+                  f"stark komprimiert und in Paketen zu {self.image_chunk} Byte über Port {IMAGE_PORT} gesendet "
+                  f"(max_payload {self.max_payload}).")
             p.js_ready('nx_initFileDragArea("dropZone", "image_data");')
             p.dropzone('dropZone', "Bild hier ablegen")
             p(f'<div><input type="file" accept="image/*" onchange="mb_image_pick(this)"> '

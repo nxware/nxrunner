@@ -31,6 +31,7 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | `image_min_complete` | 0.9 | Anteil des lückenlosen Anfangs, ab dem nichts nachgefordert wird |
 | `image_max_rounds` | 3 | maximale Nachforderungen je Bild (Empfänger) bzw. je Bild und Anfrager (Sender) |
 | `automations_file` | – | JSON-Datei für die Automations (periodische Nachrichten), ohne Angabe nur im Speicher |
+| `max_payload` | 227 | Byte je Paket auf Port 256 beim Senden (höchstens 227), siehe [Größentest](#größentest) |
 
 > Der Typ hieß früher `meshtastic`. Bestehende Konfigurationen und Jobs mit `type: meshtastic` auf `mb` umstellen.
 
@@ -46,6 +47,8 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | Automations | Periodic: Textnachrichten in festem Intervall senden, Inhalt fester Text oder Feld eines Jobs |
 | Devices | verbundenes Gerät mit Trennen-Button; Meshtastic-Geräte an seriellen Ports, per mDNS im Netz und per Bluetooth LE |
 | GPIO | Remote Hardware (in Arbeit) |
+
+Die Paketzahl bei gesendeten Bildern und Jobs (z.B. `84/84 Pakete`) zählt nur die an das Funkmodul übergebenen Pakete. Lehnt das Funkmodul ein Paket ab (Routing-Fehler wie `DUTY_CYCLE_LIMIT`), wird das über die Paket-ID zugeordnet: Bilder und Jobs zeigen dann „n vom Funkmodul abgelehnt“ mit den Gründen, das Paket-Log nennt Nachricht und Paketnummer.
 
 ## Jobs
 
@@ -94,9 +97,19 @@ einer **2-Byte-Kennung**:
 |---|---|---|
 | `nJ` | `6e 4a` | verschlüsselter Job oder Job-Ergebnis |
 | `nI` | `6e 49` | Bildpaket oder Nachforderung |
+| `nT` | `6e 54` | Größentest: 2 Byte Länge, Füllbytes |
 
 Pakete ohne eine dieser Kennungen werden ignoriert. Nutzbar sind je Paket **227 Byte**: Meshtastic erlaubt
 233 Byte für das ganze Data-Protobuf, davon gehen Portnummer und Längenfeld ab.
+
+### Größentest
+
+Nicht jede Firmware funkt so große Pakete: Ein M5STACK_C6L als Sender hat Pakete mit 227 Byte nicht gesendet
+(kein Routing-Fehler, `numPacketsTx` stieg nicht), kleine Pakete wie Texte, Nachforderungen oder das kurze letzte
+Bildpaket kamen an. Die Grenze misst der Größentest auf der Seite Pakete (`op: size_test`, `sizes`, `delay`):
+Der Sender schickt Pakete verschiedener Größe (Standard 50–227 Byte, 3 s Pause), der Empfänger zeigt die
+angekommenen im Paket-Log als „Größentest“. Die größte angekommene Größe als `max_payload` beim **Sender**
+eintragen; Empfänger setzen Bilder und Jobs unabhängig von der Paketgröße zusammen.
 
 ## Jobs (Kennung `nJ`)
 
