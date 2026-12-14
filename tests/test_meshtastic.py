@@ -52,11 +52,13 @@ class FakeIface:
     def sendData(self, data, destinationId='^all', portNum=None, **kw):
         assert len(data) <= m.MAX_PAYLOAD, len(data)
         self.sent.append(bytes(data))
+        sent = types.SimpleNamespace(id=1000 * self.num + len(self.sent))   # wie MeshPacket der Bibliothek
         if self.drop:
-            return
+            return sent
         packet = {'from': self.num, 'fromId': f'!{self.num:08x}', 'to': destinationId,
                   'decoded': {'portnum': portNum, 'payload': bytes(data)}}
         self.peer.bot.onReceive(packet, self.peer)
+        return sent
 
 
 def make_key(path):
@@ -171,6 +173,47 @@ class MeshJobTestCase(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual([], self.rec_b.jobs)
         self.assertEqual([], self.ib.sent)
+
+    def test_packet_log_marks_bad_job(self):
+        token = self.a.crypt('encrypt_file', m.deflate(b'kein json'))
+        import base64
+        frag = m.split_fragments(base64.urlsafe_b64decode(token), 7)[0]
+        self.b.onReceive({'from': 1, 'fromId': '!00000001', 'decoded': {'portnum': m.JOB_PORT, 'payload': frag}},
+                         self.ib)
+        entry = self.b.packet_log[0]
+        self.assertEqual('Job', entry['kind'])
+        self.assertTrue(wait_for(lambda: entry['status'] == m.PACKET_ERROR))
+        self.assertIn('nicht entschlüsselbar', entry['notes'][0])
+
+    def test_packet_log_all_packets(self):
+        self.b.onReceive({'from': 1, 'fromId': '!00000001', 'encrypted': 'AAAAAAAA'}, self.ib)
+        self.b.onReceive({'fromId': '!00000001', 'decoded': {'portnum': 'TEXT_MESSAGE_APP', 'payload': b'\xff'}},
+                         self.ib)
+        self.b.onReceive({'fromId': '!00000001', 'decoded': {'portnum': 'PRIVATE_APP', 'payload': b'xx1'}}, self.ib)
+        self.b.onReceive({'fromId': '!00000001', 'decoded': {'portnum': 'TEXT_MESSAGE_APP', 'payload': b'hi'},
+                          'hopStart': 3, 'hopLimit': 1}, self.ib)
+        self.b.onReceive({'fromId': '!00000002', 'decoded': {'portnum': 'ROUTING_APP', 'requestId': 42,
+                          'routing': {'errorReason': 'NONE'}}}, self.ib)
+        self.assertEqual(m.PACKET_OK, self.b.packet_log[0]['status'])
+        self.b.packet_log.popleft()
+        self.b.onReceive({'fromId': '!00000002', 'decoded': {'portnum': 'ROUTING_APP', 'requestId': 42,
+                          'routing': {'errorReason': 'DUTY_CYCLE_LIMIT'}}}, self.ib)
+        self.assertIn('DUTY_CYCLE_LIMIT', self.b.packet_log.popleft()['notes'][0])
+        self.b.packet_errors -= 1
+        log = list(self.b.packet_log)
+        self.assertEqual([m.PACKET_OK, m.PACKET_WARN, m.PACKET_ERROR, m.PACKET_ERROR], [e['status'] for e in log])
+        self.assertEqual(2, log[0]['hops'])
+        self.assertEqual(6, log[3]['size'])
+        self.assertEqual(2, self.b.packet_errors)
+        from nwebclient import base
+        p = base.Page()
+        self.b.part_packets(p, {'filter': 'errors'})
+        html = str(p)
+        self.assertIn('nicht entschlüsselt', html)
+        self.assertIn('UnicodeDecodeError', html)
+        self.assertNotIn('hopStart', html)
+        self.assertTrue(self.b.execute(dict(type='mb', op='clear_packets'))['success'])
+        self.assertEqual(0, len(self.b.packet_log))
 
     def test_devices_shows_connection_and_disconnect(self):
         from nwebclient import base
@@ -361,12 +404,13 @@ class MeshImageTestCase(unittest.TestCase):
 
     def test_small_loss_accepted(self):
         self.b.image_resend_timeout = 0.3
-        res = self.a.send_image(make_photo(), dest=2)
+        photo = make_photo()                    # dasselbe Bild zweimal: make_photo rauscht zufaellig
+        res = self.a.send_image(photo, dest=2)
         last = res['fragments'] - 1             # erstes Bild ohne Verlust, nur um die Paketzahl zu kennen
         self.assertTrue(wait_for(lambda: self.image_entry() is not None and self.image_entry()['done']))
         self.b.received_images.clear()
         self.lossy(lambda idx, n: idx == last)  # nur das letzte Paket fehlt: > 90 % nutzbar
-        res = self.a.send_image(make_photo(), dest=2)
+        res = self.a.send_image(photo, dest=2)
         self.assertTrue(wait_for(lambda: self.image_entry() is not None and self.image_entry()['state'] == 'accepted'))
         self.assertEqual(0, self.image_entry()['rounds'])
         self.assertEqual(0, self.a.sent_images[res['id']]['resent'])
@@ -394,6 +438,21 @@ class MeshImageTestCase(unittest.TestCase):
                          self.ib)
         self.assertEqual(0, len(self.b.received_images))
         self.assertTrue(all(len(f) <= 227 for f in self.ia.sent))
+
+    def test_routing_error_assigned_to_image(self):
+        self.ia.drop = True
+        res = self.a.send_image(make_photo(), dest=2)
+        self.assertTrue(wait_for(lambda: self.a.sent_images[res['id']]['sent'] == res['fragments']))
+        for n in (1, 2):   # das Funkmodul lehnt die ersten beiden Pakete ab
+            self.a.onReceive({'fromId': '!00000001', 'decoded': {'portnum': 'ROUTING_APP', 'requestId': 1000 + n,
+                              'routing': {'errorReason': 'DUTY_CYCLE_LIMIT'}}}, self.ia)
+        entry = self.a.sent_images[res['id']]
+        self.assertEqual({'DUTY_CYCLE_LIMIT': 2}, entry['rejected'])
+        self.assertIn(f"Bild {res['id']} Paket 2/", self.a.packet_log[0]['notes'][0])
+        from nwebclient import base
+        p = base.Page()
+        self.a.part_images(p)
+        self.assertIn('2 vom Funkmodul abgelehnt', str(p))
 
     def test_text_message_listed(self):
         # echte Pakete enthalten zusaetzlich 'raw' (MeshPacket mit numerischem Port)

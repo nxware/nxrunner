@@ -40,6 +40,7 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 |---|---|
 | Übersicht | Verbindungsstatus, Textnachricht senden |
 | Messages | die letzten 25 empfangenen Textnachrichten (Port 1) |
+| Pakete | Log der letzten 200 eingehenden Pakete (Port, Größe, SNR/RSSI, Hops, Rohdaten); fehlerhafte (nicht entschlüsselbar, Exception, Job nicht entschlüsselbar) und verworfene (unbekannte Kennung, ungültiger Header, Wiederholung) sind markiert und filterbar
 | Jobs | Job an einen Knoten senden, gesendete Jobs mit Ergebnissen, empfangene Jobs |
 | Bilder | Bild hochladen und senden, empfangene Bilder mit Vorschau während der Übertragung |
 | Automations | Periodic: Textnachrichten in festem Intervall senden, Inhalt fester Text oder Feld eines Jobs |

@@ -56,6 +56,44 @@ ruft der Runner eine Op seines Gegenstuecks auf.
   `federation_bon_guids` und `federation_bons`). Die Warteschlange `jobq` mit den Bildern bleibt lokal;
   Aenderungen und Loeschungen bekannter Bons werden nicht abgeglichen.
 
+## Schluesseltyp aes256gcm
+
+```yaml
+  keys:
+    key4:
+      type: aes256gcm
+      secret: mysecretverylongkey   # mind. 16 Zeichen, auf allen Instanzen gleich
+```
+
+Nur Standardverfahren (Web Crypto, Java, .NET, Go, Node, OpenSSL), Jobs werden immer verschluesselt:
+
+1. Schluessel ableiten: HKDF-SHA256 (RFC 5869), IKM = secret (UTF-8), Salt leer, Laenge 32 Byte;
+   `info = "nxj-sig"` fuer die Signatur, `info = "nxj-enc"` fuer die Verschluesselung.
+2. Job-JSON mit AES-256-GCM verschluesseln: 12 Byte Zufalls-Nonce, AAD = Schluesselname (`kid`, UTF-8),
+   Tag 16 Byte. Claim `enc` = base64url ohne Padding von `nonce || ciphertext || tag`.
+3. JWT mit Header `{"alg": "HS256", "kid": "<name>"}` und den Claims `iss`, `iat`, `exp`, `jti`, `enc`
+   (optional `port`) mit dem nxj-sig-Schluessel signieren.
+
+## Proxies: Runner anderer Instanzen
+
+```yaml
+  instances:
+    - host: 192.168.178.78
+      port: 7070
+      runner:
+        runner_a: remote_runner_a   # runner_a der Instanz ist hier als remote_runner_a verfuegbar
+```
+
+Jobs an `remote_runner_a` gehen signiert ueber `/api/nxj` an `runner_a` der Instanz (`type` wird ersetzt).
+Auf der Seite Federation -> Instanz (Link in der Instanzen-Tabelle) stehen die Runner der Instanz (Op `runners`);
+"Als Proxy" (Op `add_proxy`) macht einen davon bis zum Neustart hier verfuegbar. Ein vorhandener lokaler Runner
+mit demselben Namen wird nicht ueberschrieben.
+
+Die Seiten des Proxys kommen per Job `{"type": "<entfernt>", "page": "<seite>", ...}` (`api_page`) von der
+Instanz. Links (`type=<entfernt>`, `<entfernt>=<seite>`) und Buttons (`"type": "<entfernt>"`) werden auf den
+lokalen Namen umgeschrieben, damit Folgeaufrufe wieder ueber den Proxy laufen. Nur `part_*`-Seiten gehen so,
+eigene `page_*`-Methoden des entfernten Runners nicht.
+
 ## Ops
 
 | Op | Beschreibung |
@@ -63,5 +101,7 @@ ruft der Runner eine Op seines Gegenstuecks auf.
 | `call` | `instance`, `job` (JSON), `key` – Job signiert senden |
 | `ping` | signierter `get_nxname`-Job |
 | `instances`, `keys` | Uebersicht |
+| `runners` | Runner dieser Instanz |
+| `add_proxy` | `instance`, `runner`, `name` – Runner einer Instanz hier als Proxy |
 | `federate` | Federated-Runner sofort abgleichen |
 | `federated_runners` | `types` (kommagetrennt) – welche davon hier Federated sind |

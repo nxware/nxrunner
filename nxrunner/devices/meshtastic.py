@@ -31,6 +31,10 @@ from nwebclient import dev
 
 MDNS_SERVICE = '_meshtastic._tcp.local.'
 MAX_MESSAGES = 25
+MAX_PACKETS = 200                   # Eintraege im Paket-Log
+MAX_TRACKED = 1000                  # gemerkte IDs gesendeter Pakete (Zuordnung von Routing-Fehlern)
+PACKET_OK, PACKET_WARN, PACKET_ERROR = 'ok', 'warn', 'error'
+PACKET_LEVEL = {PACKET_OK: 0, PACKET_WARN: 1, PACKET_ERROR: 2}
 
 # Jobs und Bilder laufen auf PRIVATE_APP (256): eigene Portnummern (z.B. 370) kennt die Android-App nicht, sie
 # sendet und liest sie als Port 0. Eine 2-Byte-Kennung am Paketanfang trennt Jobs, Bilder und andere private Apps.
@@ -178,6 +182,9 @@ class MeshtasticBot(r.BaseJobExecutor):
         self.connect_error = None
         self.last = ''
         self.messages = deque(maxlen=MAX_MESSAGES)
+        self.packet_log = deque(maxlen=MAX_PACKETS)  # alle eingehenden Pakete, neueste zuerst
+        self.packet_errors = 0
+        self._tracked = OrderedDict()           # Paket-ID -> dict(label, track), fuer Routing-Fehler
         self.receive_count = 0
         self.max_fragments = int(max_fragments)
         self.max_age = max_age
@@ -391,29 +398,147 @@ class MeshtasticBot(r.BaseJobExecutor):
         """called when a packet arrives"""
         if interface is not None and self.iface is not None and interface is not self.iface:
             return  # Paket eines anderen Interfaces im selben Prozess
+        entry = None
         try:
             self.receive_count += 1
             self.last = str(packet)
             self.info(f"Received: {packet}")
-            pn = self.portnum(packet)
-            if pn == PRIVATE_PORT:
-                payload = packet['decoded'].get('payload', b'')
-                if payload.startswith(JOB_MAGIC):
-                    self.receive_fragment(packet)
-                elif payload.startswith(IMAGE_MAGIC):
-                    self.receive_image_fragment(packet)
-                # sonst: andere private App auf Port 256
-            elif pn == TEXT_PORT:
-                message = packet['decoded']['payload'].decode('utf-8')
-                from_id = packet.get('fromId')
-                self.last = message
-                self.messages.appendleft(dict(time=datetime.now(), from_id=from_id, sender=self.node_name(from_id),
-                                              text=message, snr=packet.get('rxSnr'), rssi=packet.get('rxRssi')))
-                self.emit_event('on_message', message=f'{message}')
-            else:
-                self.emit_event('on_message', message=f'{packet}')
+            entry = self.log_packet(packet)
+            self.dispatch_packet(packet, entry)
         except Exception as e:
             self.error(e)
+            if entry is not None:
+                self.mark_packet(entry, PACKET_ERROR, f"{type(e).__name__}: {e}")
+
+    def dispatch_packet(self, packet, entry):
+        """ Paket je nach Port verarbeiten, entry ist der Eintrag im Paket-Log """
+        pn = self.portnum(packet)
+        if pn == PRIVATE_PORT:
+            self.dispatch_private(packet, entry)
+        elif pn == TEXT_PORT:
+            entry['kind'] = 'Text'
+            message = packet['decoded']['payload'].decode('utf-8')
+            from_id = packet.get('fromId')
+            self.last = message
+            self.messages.appendleft(dict(time=datetime.now(), from_id=from_id, sender=self.node_name(from_id),
+                                          text=message, snr=packet.get('rxSnr'), rssi=packet.get('rxRssi')))
+            self.emit_event('on_message', message=f'{message}')
+        else:
+            self.check_routing(packet, entry)
+            self.emit_event('on_message', message=f'{packet}')
+
+    def check_routing(self, packet, entry):
+        """ ROUTING_APP mit errorReason: das Funkmodul meldet, dass ein Paket nicht gesendet/zugestellt wurde """
+        decoded = packet.get('decoded') or {}
+        if decoded.get('portnum') != 'ROUTING_APP':
+            return
+        entry['kind'] = 'Routing'
+        reason = (decoded.get('routing') or {}).get('errorReason')
+        if reason and reason != 'NONE':
+            request_id = decoded.get('requestId')
+            label = self.reject_packet(request_id, reason)
+            self.mark_packet(entry, PACKET_ERROR, f"Routing-Fehler {reason} für " +
+                             (label or f"Paket {request_id}"))
+
+    def track_packet(self, packet_id, label, track=None):
+        """ ID eines gesendeten Pakets merken, um spaetere Routing-Fehler zuordnen zu koennen """
+        if packet_id is None:
+            return
+        with self._lock:
+            self._tracked[packet_id] = dict(label=label, track=track)
+            while len(self._tracked) > MAX_TRACKED:
+                self._tracked.popitem(last=False)
+
+    def reject_packet(self, packet_id, reason):
+        """ Routing-Fehler beim gesendeten Paket vermerken, :return: dessen Beschreibung oder None """
+        with self._lock:
+            info = self._tracked.get(packet_id)
+            if info is None:
+                return None
+            track = info['track']
+            if track is not None:
+                rejected = track.setdefault('rejected', {})
+                rejected[reason] = rejected.get(reason, 0) + 1
+        return info['label']
+
+    @staticmethod
+    def rejected_text(entry) -> str:
+        """ Badge mit der Anzahl abgelehnter Pakete und den Gruenden, leer ohne Ablehnungen """
+        rejected = dict(entry.get('rejected') or {})
+        if not rejected:
+            return ''
+        reasons = ', '.join(f"{w.s(k)} {v}" for k, v in rejected.items())
+        return ' ' + w.badge(f"{sum(rejected.values())} vom Funkmodul abgelehnt", kind='error',
+                             hint="Das Funkmodul hat diese Pakete per Routing-Fehler zurückgewiesen") + f" ({reasons})"
+
+    def dispatch_private(self, packet, entry):
+        """ Port 256: Jobs (nJ), Bilder (nI), sonst andere private App """
+        payload = packet['decoded'].get('payload', b'')
+        if payload.startswith(JOB_MAGIC):
+            entry['kind'] = 'Job'
+            note = self.receive_fragment(packet, entry)
+        elif payload.startswith(IMAGE_MAGIC):
+            entry['kind'] = 'Bild'
+            note = self.receive_image_fragment(packet)
+        else:
+            entry['kind'] = 'privat'
+            note = f"unbekannte Kennung {payload[:2]!r}, ignoriert"
+        if note:
+            self.mark_packet(entry, PACKET_WARN, note)
+
+    # --- Paket-Log ------------------------------------------------------------------------------------
+
+    @staticmethod
+    def payload_size(packet):
+        decoded = packet.get('decoded') or {}
+        data = decoded.get('payload')
+        if data is None:
+            data = getattr(packet.get('raw'), 'encrypted', None) or packet.get('encrypted')
+            if isinstance(data, str):     # MessageToDict liefert bytes als Base64
+                return len(data) * 3 // 4
+        return len(data) if isinstance(data, (bytes, bytearray, str)) else None
+
+    @staticmethod
+    def packet_text(packet, limit=2000) -> str:
+        text = str({k: v for k, v in packet.items() if k != 'raw'})
+        return text if len(text) <= limit else text[:limit] + '…'
+
+    @staticmethod
+    def hops(packet):
+        start, limit = packet.get('hopStart'), packet.get('hopLimit')
+        return start - limit if isinstance(start, int) and isinstance(limit, int) else None
+
+    def log_packet(self, packet) -> dict:
+        """ Paket im Paket-Log vermerken, Pakete ohne decoded (nicht entschluesselbar) gelten als fehlerhaft """
+        decoded = packet.get('decoded') or {}
+        entry = dict(time=datetime.now(), id=packet.get('id'), from_id=packet.get('fromId') or packet.get('from'),
+                     to_id=packet.get('toId') or packet.get('to'), port=decoded.get('portnum'), kind='',
+                     size=self.payload_size(packet), snr=packet.get('rxSnr'), rssi=packet.get('rxRssi'),
+                     hops=self.hops(packet), channel=packet.get('channel'), status=PACKET_OK, notes=[],
+                     raw=self.packet_text(packet))
+        with self._lock:
+            self.packet_log.appendleft(entry)
+        if not decoded:
+            self.mark_packet(entry, PACKET_ERROR, "nicht entschlüsselt (anderer Kanal/Schlüssel?)"
+                             if 'encrypted' in packet else "ohne Inhalt (decoded fehlt)")
+        return entry
+
+    def mark_packet(self, entry, status, note):
+        """ Status nur verschaerfen (ok -> warn -> error), Hinweise sammeln """
+        if entry is None:
+            return
+        with self._lock:
+            if PACKET_LEVEL[status] > PACKET_LEVEL[entry['status']]:
+                if status == PACKET_ERROR:
+                    self.packet_errors += 1
+                entry['status'] = status
+            entry['notes'].append(str(note))
+
+    def execute_clear_packets(self, data):
+        with self._lock:
+            self.packet_log.clear()
+            self.packet_errors = 0
+        return self.success("Paket-Log geleert", ui_reload=True)
 
     # --- Jobs ueber das Mesh (Port 256, Kennung nJ) ---------------------------------------------------
 
@@ -468,22 +593,31 @@ class MeshtasticBot(r.BaseJobExecutor):
         if len(frags) > self.max_fragments:
             return self.fail(f"Nachricht zu gross: {len(frags)} Pakete, erlaubt {self.max_fragments}",
                              fragments=len(frags))
+        entry = None
         if ref is None:
+            entry = dict(time=datetime.now(), dest=dest, job=job, fragments=len(frags), size=len(token), replies=[])
             with self._lock:
-                self.sent_jobs[msg_id] = dict(time=datetime.now(), dest=dest, job=job, fragments=len(frags),
-                                              size=len(token), replies=[])
+                self.sent_jobs[msg_id] = entry
                 while len(self.sent_jobs) > MAX_JOBS:
                     self.sent_jobs.popitem(last=False)
-        threading.Thread(target=self._send_fragments, args=(frags, dest), daemon=True).start()
+        label = f"Job {msg_id}" if ref is None else f"Ergebnis zu Job {ref}"
+        threading.Thread(target=self._send_fragments, args=(frags, dest, JOB_PORT, None, entry, label),
+                         daemon=True).start()
         return self.success(id=msg_id, fragments=len(frags), size=len(token))
 
-    def _send_fragments(self, frags, dest, port=JOB_PORT, progress=None):
-        """ :param progress: dict, dessen Feld sent die Anzahl gesendeter Pakete bekommt """
+    def _send_fragments(self, frags, dest, port=JOB_PORT, progress=None, track=None, label=''):
+        """
+        :param progress: dict, dessen Feld sent die Anzahl an das Funkmodul uebergebener Pakete bekommt
+        :param track: dict, das abgelehnte Pakete (Routing-Fehler) gezaehlt bekommt, Standard progress
+        :param label: Beschreibung der Nachricht fuer das Paket-Log, z.B. Bild 1234
+        """
+        track = progress if track is None else track
         for i, frag in enumerate(frags):
             if i > 0 and self.fragment_delay > 0:
                 time.sleep(self.fragment_delay)
             try:
-                self.iface.sendData(frag, destinationId=dest, portNum=port)
+                sent = self.iface.sendData(frag, destinationId=dest, portNum=port)
+                self.track_packet(getattr(sent, 'id', None), f"{label} Paket {i + 1}/{len(frags)}", track)
             except Exception as e:
                 self.error(f"Senden von Paket {i + 1}/{len(frags)} fehlgeschlagen: {e}")
                 if progress is not None:
@@ -517,7 +651,8 @@ class MeshtasticBot(r.BaseJobExecutor):
             self.sent_images[img_id] = entry
             while len(self.sent_images) > MAX_IMAGES:
                 self.sent_images.popitem(last=False)
-        threading.Thread(target=self._send_fragments, args=(frags, dest, IMAGE_PORT, entry), daemon=True).start()
+        threading.Thread(target=self._send_fragments, args=(frags, dest, IMAGE_PORT, entry, None, f"Bild {img_id}"),
+                         daemon=True).start()
         return self.success(id=img_id, bytes=len(jpeg), fragments=count, width=size[0], height=size[1], quality=q,
                             seconds=round(count * max(self.fragment_delay, 0.1)))
 
@@ -538,17 +673,19 @@ class MeshtasticBot(r.BaseJobExecutor):
 
     def receive_image_fragment(self, packet):
         payload = packet['decoded'].get('payload', b'')
+        """ :return: None oder Grund, warum das Paket verworfen wurde """
         if not payload.startswith(IMAGE_MAGIC):
-            return  # andere private App auf Port 256
+            return "keine Bild-Kennung"  # andere private App auf Port 256
         payload = payload[len(IMAGE_MAGIC):]
         if payload[:1] == bytes([IMAGE_RESEND]):
             return self.handle_resend_request(packet, payload)
         if len(payload) < IMAGE_HEADER.size:
-            return
+            return f"Bild-Paket zu kurz ({len(payload)} Byte)"
         ver, img_id, idx, count = IMAGE_HEADER.unpack(payload[:IMAGE_HEADER.size])
         if ver != IMAGE_VERSION or count == 0 or idx >= count or count > self.max_image_fragments:
-            self.info(f"Bild-Paket verworfen: ver={ver} idx={idx} count={count}")
-            return
+            note = f"Bild-Paket verworfen: ver={ver} idx={idx} count={count}"
+            self.info(note)
+            return note
         sender = packet.get('from', packet.get('fromId'))
         with self._lock:
             entry = self.received_images.get((sender, img_id))
@@ -621,18 +758,19 @@ class MeshtasticBot(r.BaseJobExecutor):
     def handle_resend_request(self, packet, payload: bytes):
         """ Sender: angeforderte Pakete eines gesendeten Bildes erneut an den Anfrager senden """
         if len(payload) < RESEND_HEADER.size:
-            return
+            return "Nachforderung zu kurz"
         _, img_id = RESEND_HEADER.unpack(payload[:RESEND_HEADER.size])
         requester = packet.get('from', packet.get('fromId'))
         body = payload[RESEND_HEADER.size:]
         with self._lock:
             entry = self.sent_images.get(img_id)
             if entry is None:
-                self.info(f"Nachforderung für unbekanntes Bild {img_id} von {packet.get('fromId')}")
-                return
+                note = f"Nachforderung für unbekanntes Bild {img_id}"
+                self.info(f"{note} von {packet.get('fromId')}")
+                return note
             rounds = entry['requests'].get(requester, 0)
             if rounds >= self.image_max_rounds:
-                return
+                return f"Nachforderung für Bild {img_id}: mehr als {self.image_max_rounds} Runden"
             entry['requests'][requester] = rounds + 1
             count = entry['fragments']
             indices = []
@@ -643,7 +781,9 @@ class MeshtasticBot(r.BaseJobExecutor):
             entry['resent'] += len(indices)
             frags = [image_fragment(img_id, entry['jpeg'], i, count) for i in indices]
         self.info(f"Sende {len(frags)} Pakete von Bild {img_id} erneut an {packet.get('fromId')}")
-        threading.Thread(target=self._send_fragments, args=(frags, requester, IMAGE_PORT), daemon=True).start()
+        threading.Thread(target=self._send_fragments,
+                         args=(frags, requester, IMAGE_PORT, None, entry, f"Bild {img_id} (nachgesendet)"),
+                         daemon=True).start()
 
     @staticmethod
     def contiguous_parts(entry) -> int:
@@ -658,17 +798,22 @@ class MeshtasticBot(r.BaseJobExecutor):
         """ zusammenhaengender Anfang der empfangenen Pakete (nur der ist fuer progressive JPEG nutzbar) """
         return b''.join(entry['parts'][i] for i in range(cls.contiguous_parts(entry)))
 
-    def receive_fragment(self, packet):
+    def receive_fragment(self, packet, log_entry=None):
+        """
+        :param log_entry: Eintrag im Paket-Log, bekommt Fehler beim Entschluesseln
+        :return: None oder Grund, warum das Paket verworfen wurde
+        """
         payload = packet['decoded'].get('payload', b'')
         if not payload.startswith(JOB_MAGIC):
-            return
+            return "keine Job-Kennung"
         payload = payload[len(JOB_MAGIC):]
         if len(payload) < FRAGMENT_HEADER.size:
-            return
+            return f"Job-Paket zu kurz ({len(payload)} Byte)"
         ver, msg_id, idx, count = FRAGMENT_HEADER.unpack(payload[:FRAGMENT_HEADER.size])
         if ver != PROTO_VERSION or count == 0 or idx >= count or count > self.max_fragments:
-            self.info(f"Job-Paket verworfen: ver={ver} idx={idx} count={count}")
-            return
+            note = f"Job-Paket verworfen: ver={ver} idx={idx} count={count}"
+            self.info(note)
+            return note
         sender = packet.get('from', packet.get('fromId'))
         now = time.time()
         with self._lock:
@@ -677,16 +822,16 @@ class MeshtasticBot(r.BaseJobExecutor):
             entry = self._partial.setdefault((sender, msg_id), dict(time=now, count=count, parts={}))
             if entry['count'] != count:
                 del self._partial[(sender, msg_id)]
-                return
+                return f"Paketanzahl passt nicht zu Nachricht {msg_id}, verworfen"
             entry['parts'][idx] = payload[FRAGMENT_HEADER.size:]
             if len(entry['parts']) < count:
                 return
             del self._partial[(sender, msg_id)]
         token = b''.join(entry['parts'][i] for i in range(count))
-        threading.Thread(target=self.handle_message, args=(token, sender, packet.get('fromId'), msg_id),
+        threading.Thread(target=self.handle_message, args=(token, sender, packet.get('fromId'), msg_id, log_entry),
                          daemon=True).start()
 
-    def handle_message(self, token: bytes, sender, from_id, msg_id: int):
+    def handle_message(self, token: bytes, sender, from_id, msg_id: int, log_entry=None):
         """ vollstaendige Nachricht entschluesseln, Job ausfuehren und das Ergebnis zuruecksenden """
         digest = hashlib.sha256(token).digest()
         now = time.time()
@@ -696,12 +841,14 @@ class MeshtasticBot(r.BaseJobExecutor):
                 del self._seen[key]
             if digest in self._seen:
                 self.info(f"Wiederholte Nachricht von {from_id} verworfen")
+                self.mark_packet(log_entry, PACKET_WARN, f"Wiederholung von Nachricht {msg_id}, verworfen")
                 return
             self._seen[digest] = now
         try:
             job = self.decode_message(token)
         except Exception as e:
             self.error(f"Job von {from_id} verworfen: {e}")
+            self.mark_packet(log_entry, PACKET_ERROR, f"Job nicht entschlüsselbar: {type(e).__name__}: {e}")
             return
         is_reply = job.get('type') == self.type and job.get('op') == 'd'
         try:
@@ -880,6 +1027,7 @@ class MeshtasticBot(r.BaseJobExecutor):
         """ obere Navigation, active = Titel der aktuellen Seite """
         p.nav(("Übersicht", self.link(self.part_index), "Verbindungsstatus und Nachrichten"),
               ("Messages", self.link(self.part_messages), f"Die letzten {MAX_MESSAGES} empfangenen Nachrichten"),
+              ("Pakete", self.link(self.part_packets), f"Log der letzten {MAX_PACKETS} eingehenden Pakete, auch fehlerhafte"),
               ("Jobs", self.link(self.part_jobs), f"Verschlüsselte Jobs über Port {JOB_PORT}"),
               ("Bilder", self.link(self.part_images), f"Bilder über Port {IMAGE_PORT} senden und empfangen"),
               ("Automations", self.link(self.part_automations), "Periodische Nachrichten"),
@@ -899,13 +1047,24 @@ class MeshtasticBot(r.BaseJobExecutor):
         else:
             p.prop("Verbindung", w.badge("nicht verbunden", kind='default'))
 
+    # Spaltenkoepfe mit Tooltip (title), Texte ohne Anfuehrungszeichen, da w.tag Attribute nicht escaped
+    HINT_SNR = ("Signal-Rausch-Abstand in dB beim Empfang des letzten Hops. Über 0 dB ist das Signal stärker als das "
+                "Rauschen, LoRa dekodiert je nach Preset noch bis etwa -7 bis -20 dB.")
+    HINT_RSSI = ("Empfangsstärke in dBm beim letzten Hop. Näher an 0 ist stärker: -60 sehr gut, -90 mäßig, unter etwa "
+                 "-115 kaum noch empfangbar.")
+
+    @staticmethod
+    def hint_header(label: str, hint: str) -> str:
+        return w.tag('span', label, title=hint, style='cursor: help; text-decoration: underline dotted;')
+
     def part_messages(self, p: base.Page, params={}):
         self.nav(p, "Messages")
         with p.section(h=f"Letzte {MAX_MESSAGES} Nachrichten"):
             if not self.messages:
                 p(w.alert_info("Noch keine Nachrichten empfangen."))
                 return
-            rows = [['Zeit', 'Von', 'Nachricht', 'SNR', 'RSSI']]
+            rows = [['Zeit', 'Von', 'Nachricht', self.hint_header('SNR', self.HINT_SNR),
+                     self.hint_header('RSSI', self.HINT_RSSI)]]
             for m in list(self.messages):
                 rows.append([m['time'].strftime('%d.%m. %H:%M:%S'), w.s(m['sender']), w.s(m['text']),
                              '' if m['snr'] is None else m['snr'], '' if m['rssi'] is None else m['rssi']])
@@ -915,6 +1074,46 @@ class MeshtasticBot(r.BaseJobExecutor):
     def short_json(value, limit=120) -> str:
         text = json.dumps(value, default=str, ensure_ascii=False)
         return w.s(text if len(text) <= limit else text[:limit] + '…')
+
+    PACKET_BADGE = {PACKET_OK: ('ok', 'success'), PACKET_WARN: ('verworfen', 'warn'),
+                    PACKET_ERROR: ('fehlerhaft', 'error')}
+
+    @staticmethod
+    def port_label(port) -> str:
+        return {TEXT_PORT: 'TEXT_MESSAGE_APP', PRIVATE_PORT: 'PRIVATE_APP'}.get(port, '-' if port is None else str(port))
+
+    def packet_row(self, e) -> list:
+        label, kind = self.PACKET_BADGE[e['status']]
+        status = w.badge(label, kind=kind) + ''.join('<br>' + w.s(n) for n in e['notes'])
+        signal = ' / '.join('' if v is None else str(v) for v in (e['snr'], e['rssi']))
+        details = f'<details><summary>roh</summary>{w.pre(e["raw"], escape=True)}</details>'
+        return [e['time'].strftime('%d.%m. %H:%M:%S'), w.s(self.node_name(e['from_id'])), w.s(e['to_id']),
+                w.s(self.port_label(e['port'])) + (f" ({w.s(e['kind'])})" if e['kind'] else ''),
+                '' if e['size'] is None else f"{e['size']} B", signal, '' if e['hops'] is None else e['hops'],
+                status, details]
+
+    def part_packets(self, p: base.Page, params={}):
+        """ Log aller eingehenden Pakete, filter=errors zeigt nur fehlerhafte und verworfene """
+        self.nav(p, "Pakete")
+        only_errors = params.get('filter') == 'errors'
+        with self._lock:
+            entries = [dict(e, notes=list(e['notes'])) for e in self.packet_log]
+        bad = [e for e in entries if e['status'] != PACKET_OK]
+        with p.section(h=f"Eingehende Pakete (letzte {MAX_PACKETS})"):
+            p.prop("Empfangen", self.receive_count)
+            p.prop("Fehlerhaft", self.packet_errors)
+            p(w.a("Alle", self.link(self.part_packets), hint="Alle eingehenden Pakete anzeigen") + ' | ' +
+              w.a(f"Nur fehlerhafte/verworfene ({len(bad)})", self.link(self.part_packets, filter='errors'),
+                  hint="Nur Pakete mit Fehler oder Warnung anzeigen") + ' ' +
+              self.action_btn({'type': self.type, 'op': 'clear_packets', 'title': "Leeren"},
+                              hint="Paket-Log leeren"))
+            shown = bad if only_errors else entries
+            if not shown:
+                p(w.alert_info("Keine fehlerhaften Pakete." if only_errors else "Noch keine Pakete empfangen."))
+                return
+            signal = self.hint_header('SNR', self.HINT_SNR) + ' / ' + self.hint_header('RSSI', self.HINT_RSSI)
+            p(w.table([['Zeit', 'Von', 'An', 'Port', 'Größe', signal, 'Hops', 'Status', '']] +
+                      [self.packet_row(e) for e in shown]))
 
     def part_jobs(self, p: base.Page, params={}):
         self.nav(p, "Jobs")
@@ -934,7 +1133,7 @@ class MeshtasticBot(r.BaseJobExecutor):
                 for msg_id, e in sent:
                     res = '<br>'.join(f"{w.s(rp['src'])}: {self.short_json(rp['r'])}" for rp in e['replies'])
                     rows.append([e['time'].strftime('%d.%m. %H:%M:%S'), msg_id, w.s(e['dest']),
-                                 self.short_json(e['job']), f"{e['fragments']} ({e['size']} B)",
+                                 self.short_json(e['job']), f"{e['fragments']} ({e['size']} B)" + self.rejected_text(e),
                                  res or w.badge("wartet", kind='warn')])
                 p(w.table(rows))
         with p.section(h="Empfangene Jobs"):
@@ -1017,7 +1216,9 @@ class MeshtasticBot(r.BaseJobExecutor):
             for img_id, e in sent:
                 active = active or e['sent'] < e['fragments']
                 state = w.badge("Fehler", kind='error') if e.get('error') else \
-                    w.badge(f"{e['sent']}/{e['fragments']} Pakete", kind='success' if e['sent'] == e['fragments'] else 'warn')
+                    w.badge(f"{e['sent']}/{e['fragments']} Pakete", kind='success' if e['sent'] == e['fragments'] else 'warn',
+                            hint="An das Funkmodul übergeben; ob sie gefunkt wurden, zeigen erst Routing-Fehler")
+                state += self.rejected_text(e)
                 p.div(f"{e['time'].strftime('%d.%m. %H:%M:%S')} an {w.s(e['dest'])} – {e['size'][0]}×{e['size'][1]} px, "
                       f"Qualität {e['quality']}, {len(e['jpeg'])} Byte {state}"
                       + (f" – {e['resent']} Pakete nachgesendet" if e['resent'] else ''))

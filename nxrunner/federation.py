@@ -20,6 +20,9 @@ Federation: Jobs zwischen nxrunner-Instanzen austauschen, abgesichert per JWT
             key3:
               type: crypt             # Verschluesselung ueber den Crypt-Runner (nxrunner.system.crypt)
               runner: crypt           # Name des Runners, Jobs werden immer verschluesselt
+            key4:
+              type: aes256gcm         # HKDF-SHA256 + HS256 + AES-256-GCM, siehe docs/NXJ.md
+              secret: mysecretverylongkey
 
     Endpoint /api/nxj (POST): nimmt nur Jobs an, die als JWT mit einem der Schluessel signiert sind.
     Token als Form-/JSON-Feld token oder Header "Authorization: Bearer <jwt>". Details: docs/NXJ.md
@@ -32,6 +35,8 @@ Federation: Jobs zwischen nxrunner-Instanzen austauschen, abgesichert per JWT
 import base64
 import hashlib
 import json
+import os
+import re
 import threading
 import time
 import uuid
@@ -140,10 +145,60 @@ class CryptRunnerKey(FederationKey):
                 'runner': self.runner_name}
 
 
+class Aes256GcmKey(FederationKey):
+    """
+    Schluessel type: aes256gcm, secret: <langes Geheimnis> - nur Standardverfahren, in allen Sprachen verfuegbar:
+
+      Ableitung:      HKDF-SHA256(secret, salt leer, info "nxj-sig" bzw. "nxj-enc", 32 Byte)
+      Signatur:       JWT HS256 mit dem nxj-sig-Schluessel
+      Verschluesseln: AES-256-GCM mit dem nxj-enc-Schluessel, 12 Byte Zufalls-Nonce, AAD = Schluesselname (kid);
+                      enc = base64url(nonce || ciphertext || tag) ohne Padding
+    Jobs werden immer verschluesselt.
+    """
+
+    always_crypt = True
+    MIN_SECRET = 16
+
+    def __init__(self, name, secret=None, **kwargs):
+        self.name = str(name)
+        self.type = 'aes256gcm'
+        self.file = None
+        self.algorithm = 'HS256'
+        if not secret or len(str(secret)) < self.MIN_SECRET:
+            raise ValueError(f"aes256gcm braucht secret mit mindestens {self.MIN_SECRET} Zeichen")
+        raw = str(secret).encode('utf-8')
+        self.sig_key = hkdf_sha256(raw, b'nxj-sig')
+        self.enc_key = hkdf_sha256(raw, b'nxj-enc')
+        self.secret = self.sig_key
+
+    def encrypt(self, data: bytes) -> str:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        nonce = os.urandom(12)
+        ct = AESGCM(self.enc_key).encrypt(nonce, data, self.name.encode('utf-8'))
+        return base64.urlsafe_b64encode(nonce + ct).decode('ascii').rstrip('=')
+
+    def decrypt(self, token: str) -> bytes:
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        try:
+            raw = base64.urlsafe_b64decode(token + '=' * (-len(token) % 4))
+            return AESGCM(self.enc_key).decrypt(raw[:12], raw[12:], self.name.encode('utf-8'))
+        except (InvalidTag, ValueError, TypeError) as e:
+            raise ValueError(f"AES-GCM: {type(e).__name__}")
+
+
+def hkdf_sha256(secret: bytes, info: bytes) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(secret)
+
+
 def make_key(name, entry: dict, resolve=None) -> FederationKey:
     entry = dict(entry or {})
     if entry.get('type') == 'crypt':
         return CryptRunnerKey(name, resolve=resolve, **entry)
+    if entry.get('type') == 'aes256gcm':
+        return Aes256GcmKey(name, **entry)
     return FederationKey(name, **entry)
 
 
@@ -182,7 +237,7 @@ def load_openssh_key(file):
 class Instance:
     """ Eine entfernte nxrunner-Instanz """
 
-    def __init__(self, host, port=7070, require_crypt=False, name=None, **kwargs):
+    def __init__(self, host, port=7070, require_crypt=False, name=None, runner=None, **kwargs):
         self.host = str(host).strip()
         if not self.host:
             raise ValueError("Instanz braucht host")
@@ -190,6 +245,7 @@ class Instance:
         self.require_crypt = as_bool(require_crypt)
         self.name = name or ''
         self.last_seen = None
+        self.runner = {str(k): str(v or k) for k, v in (runner or {}).items()}  # {entfernt: lokaler Name}
 
     @property
     def id(self):
@@ -200,7 +256,7 @@ class Instance:
 
     def to_dict(self):
         return {'id': self.id, 'host': self.host, 'port': self.port, 'name': self.name,
-                'require_crypt': self.require_crypt, 'last_seen': self.last_seen}
+                'require_crypt': self.require_crypt, 'last_seen': self.last_seen, 'runner': dict(self.runner)}
 
 
 def as_bool(value):
@@ -277,6 +333,54 @@ class TokenCodec:
             self.nonces[jti] = exp
 
 
+class FederatedRunner(r.BaseJobExecutor):
+    """
+      Proxy: Jobs an diesen Runner gehen signiert an den Runner remote_type der Instanz instance
+      (Config: instances[].runner {entfernt: lokal} oder Seite Federation -> Instanz -> "Als Proxy")
+    """
+
+    def __init__(self, federation: "Federation", instance: "Instance", remote_type: str, type=None):
+        super().__init__(type or remote_type)
+        self.federation = federation
+        self.instance = instance
+        self.remote_type = remote_type
+
+    def execute(self, data):
+        return self.federation.send_job(self.instance, {**data, 'type': self.remote_type})
+
+    def execute_job(self, data):
+        return self.execute(data)
+
+    def page(self, params={}):
+        """ Seite des entfernten Runners per Job {'page': name} abrufen, Links/Buttons auf diesen Proxy umschreiben """
+        page_name = str(params.get(self.type) or 'index')
+        job = {k: v for k, v in params.items() if isinstance(v, (str, int, float)) and k not in ('type', self.type)}
+        res = self.execute({**job, 'page': page_name, self.remote_type: page_name})
+        p = base.Page(owner=self)
+        p.h1(f"{self.type} ({self.remote_type} auf {self.instance.name or self.instance.id})")
+        if not res.get('success'):
+            p.div("Fehler: " + w.escape(str(res.get('message', res))), _class='error')
+            self.part_proxy_info(p)
+            return p.nxui()
+        p(self.rewrite_html(str(res.get('content', ''))))
+        p(self.rewrite_html(str(res.get('intern_links', ''))))
+        self.part_proxy_info(p)
+        return p.nxui()
+
+    def part_proxy_info(self, p: base.Page):
+        p.prop("Entfernter Runner", w.escape(self.remote_type))
+        p.prop("Instanz", w.escape(f"{self.instance.id} ({self.instance.name})"))
+
+    def rewrite_html(self, html_text: str) -> str:
+        """ type=<entfernt> und <entfernt>=<seite> in Links sowie "type": "<entfernt>" in Buttons -> lokaler Name """
+        remote, local = re.escape(self.remote_type), self.type
+        html_text = re.sub(r'(?<=[?&;])type=' + remote + r'(?=[&"\'#\s]|$)', 'type=' + local, html_text)
+        html_text = re.sub(r'(?<=[?&;])' + remote + r'=', local + '=', html_text)
+        quote = r'("|\'|&quot;|&#34;|&#x27;|&#39;)'
+        return re.sub(quote + r'type\1(\s*:\s*)\1' + remote + r'\1',
+                      lambda m: f"{m.group(1)}type{m.group(1)}{m.group(2)}{m.group(1)}{local}{m.group(1)}", html_text)
+
+
 class Federated:
     """
       Mixin fuer Runner, die mit anderen Instanzen ueber die Federation (/api/nxj) zusammenarbeiten.
@@ -322,6 +426,7 @@ class Federation(r.BaseJobExecutor):
         self.define_vars('require_crypt', 'interval', 'sync')
         if start:
             self.periodic(self.interval, self.federate, daemon=True)
+            self.delayed(1, self.register_proxies)  # erst nach dem Einhaengen in den Dispatcher
 
     # ------------------------------------------------------------------
     # Konfiguration
@@ -567,6 +672,94 @@ class Federation(r.BaseJobExecutor):
             return None
         return next((i for i in self.instances.values() if i.name == name), None)
 
+    # ------------------------------------------------------------------
+    # Proxies: Runner entfernter Instanzen lokal verfuegbar machen
+    # ------------------------------------------------------------------
+
+    @op("Runner dieser Instanz (fuer die Proxy-Auswahl einer anderen Instanz)", success={'runners': 'list'},
+        name='runners')
+    def runners_op(self):
+        d = self.dispatcher()
+        entries = getattr(d, 'entries', {}) if d is not None else {}
+        rows = [{'type': t, 'loaded': bool(e.loaded),
+                 'proxy': isinstance(e.instance, FederatedRunner)} for t, e in sorted(entries.items())]
+        return self.success(runners=[row for row in rows if row['type'] != self.type])
+
+    def register_proxy(self, inst: Instance, remote_type: str, local_type: str) -> str:
+        """ Proxy-Runner local_type im Dispatcher eintragen; Fehlermeldung oder '' """
+        d = self.dispatcher()
+        if d is None or not hasattr(d, 'load_runner'):
+            return "kein Dispatcher"
+        existing = d.entries.get(local_type) if hasattr(d, 'entries') else None
+        if existing is not None and not isinstance(existing.instance, FederatedRunner):
+            return f"Runner {local_type} gibt es hier schon"
+        d.load_runner(local_type, FederatedRunner(self, inst, remote_type, type=local_type))
+        return ''
+
+    def register_proxies(self):
+        """ alle Proxies aus instances[].runner eintragen """
+        for inst in list(self.instances.values()):
+            for remote_type, local_type in inst.runner.items():
+                error = self.register_proxy(inst, remote_type, local_type)
+                if error:
+                    self.error(f"Proxy {local_type} ({remote_type}@{inst.id}): {error}")
+
+    @op("Runner einer Instanz hier als Proxy verfuegbar machen (nur im RAM)", success={'type': 'str'},
+        name='add_proxy')
+    def add_proxy_op(self, instance: str = '', runner: str = '', name: str = ''):
+        """
+        :param instance: host:port, host oder Name der Instanz
+        :param runner: Typ des Runners auf der Instanz
+        :param name: Name hier (leer = runner)
+        """
+        try:
+            inst = self.instance(instance)
+        except KeyError as e:
+            return self.fail(str(e))
+        runner, name = str(runner or '').strip(), str(name or runner or '').strip()
+        if not runner:
+            return self.fail("runner fehlt")
+        error = self.register_proxy(inst, runner, name)
+        if error:
+            return self.fail(error)
+        inst.runner[runner] = name
+        return self.success(f"{runner}@{inst.id} ist hier als {name} verfuegbar", type=name, ui_reload=True)
+
+    def remote_runners(self, inst: Instance) -> list:
+        res = self.send_job(inst, {'type': self.type, 'op': 'runners'})
+        if not res.get('success'):
+            raise ValueError(str(res.get('message', res)))
+        return res.get('runners') or []
+
+    def part_instance(self, p: base.Page, params={}):
+        self.nav(p, "Instanz")
+        try:
+            inst = self.instance(params.get('instance', ''))
+        except KeyError as e:
+            p.div(w.escape(str(e)), _class='error')
+            return
+        p.h2(f"Runner von {inst.name or inst.id}")
+        try:
+            runners = self.remote_runners(inst)
+        except ValueError as e:
+            p.div("Fehler: " + w.escape(str(e)), _class='error')
+            return
+        rows = [['Runner', 'Geladen', 'Hier als', '']]
+        for row in runners:
+            rows.append(self.remote_runner_row(inst, row))
+        p(w.table(rows))
+
+    def remote_runner_row(self, inst: Instance, row: dict) -> list:
+        remote = row['type']
+        local = inst.runner.get(remote, '')
+        if local:
+            btn = w.a("oeffnen", f"?type={local}", title=f"Proxy {local} oeffnen")
+        else:
+            btn = self.action_btn({'type': self.type, 'op': 'add_proxy', 'instance': inst.id, 'runner': remote},
+                                  label="Als Proxy", hint=f"{remote} von {inst.id} hier als {remote} verfuegbar machen")
+        return [w.escape(remote) + (' (Proxy)' if row.get('proxy') else ''), 'ja' if row.get('loaded') else 'nein',
+                w.escape(local), btn]
+
     def own_port(self) -> int:
         """ Port dieser Instanz (Arg port, Standard 7070) """
         args = self.args if self.args is not None and hasattr(self.args, 'get') else {}
@@ -611,6 +804,7 @@ class Federation(r.BaseJobExecutor):
     def nav(self, p: base.Page, active=None):
         p.nav(("Uebersicht", self.link(self.part_index), "Instanzen und Schluessel"),
               ("Einstellungen", self.link(self.part_settings), "Abgleich (Sync) der Federated-Runner ein-/ausschalten"),
+              ("Instanz", None, "Runner einer Instanz, ueber den Link in der Instanzen-Tabelle"),
               active=active)
 
     def part_index(self, p: base.Page, params={}):
@@ -632,12 +826,15 @@ class Federation(r.BaseJobExecutor):
                               hint="Abgleich aller Federated-Runner " + ("abschalten" if self.sync else "einschalten")))
 
     def instances_table(self):
-        rows = [['Instanz', 'Name', 'Verschluesselt', 'Letzter Kontakt', '']]
+        rows = [['Instanz', 'Name', 'Verschluesselt', 'Letzter Kontakt', 'Proxies', '']]
         for inst in self.instances.values():
             btn = self.action_btn({'type': self.type, 'op': 'ping', 'instance': inst.id}, label="Ping",
                                   hint=f"Signierten Test-Job an {inst.id} senden")
-            rows.append([inst.id, inst.name, 'ja' if inst.require_crypt else 'nein',
-                         self.format_time(inst.last_seen), btn])
+            link = w.a(inst.id, self.link(self.part_instance, instance=inst.id),
+                       title="Runner dieser Instanz anzeigen und als Proxy auswaehlen")
+            proxies = ', '.join(f"{r} → {l}" for r, l in inst.runner.items())
+            rows.append([link, inst.name, 'ja' if inst.require_crypt else 'nein',
+                         self.format_time(inst.last_seen), proxies, btn])
         return w.table(rows)
 
     @staticmethod

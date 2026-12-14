@@ -45,6 +45,7 @@ joystick = "nxrunner.hw.i2c:JoystickM5"
 as5600 = "nxrunner.hw.i2c:AS5600"
 fs3000 = "nxrunner.hw.i2c:FS3000"
 elrs_display = "nxrunner.hw.elrs:ElrsDisplay"
+lora_hat = "nxrunner.hw.hats:WaveshareLoRaWanHat"
 nweb_jobs = "nxrunner.jobstore:NWebJobRunner"
 direct_job_store = "nxrunner.jobstore:DirectJobStore"
 

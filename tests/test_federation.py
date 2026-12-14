@@ -208,6 +208,40 @@ class FederationTest(unittest.TestCase):
                            algorithm='HS256', headers={'kid': 'key1'})
         self.assertTrue(fed.handle_token(token)['success'])
 
+    def test_aes256gcm_key(self):
+        fed = Federation(config={'keys': {'k': {'type': 'aes256gcm', 'secret': 'mysecretverylongkey'}}}, start=False)
+        root = FakeRoot()
+        fed.getRoot = lambda: root
+        key = fed.keys['k']
+        token = fed.codec.encode({'op': 'g'}, key)
+        claims = jwt.decode(token, options={'verify_signature': False})
+        self.assertNotIn('job', claims)
+        self.assertTrue(fed.handle_token(token)['success'])
+        self.assertEqual(root.jobs, [{'op': 'g'}])
+        # manipulierter Chiffretext und unverschluesselter Job werden abgelehnt
+        enc = key.encrypt(b'{"op": "x"}')
+        bad = enc[:-2] + ('A' if enc[-2] != 'A' else 'B') + enc[-1]
+        with self.assertRaises(ValueError):
+            key.decrypt(bad)
+        plain = jwt.encode({'job': {'op': 'x'}, 'exp': int(time.time()) + 60, 'jti': 'p'}, key.sign_key(),
+                           algorithm='HS256', headers={'kid': 'k'})
+        self.assertFalse(fed.handle_token(plain)['success'])
+
+    def test_aes256gcm_interop_vector(self):
+        """ Ableitung und Format mit Standardbausteinen nachrechnen (wie es eine andere Sprache taete) """
+        import base64, hashlib, hmac
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from nxrunner.federation import Aes256GcmKey
+        key = Aes256GcmKey('k', secret='mysecretverylongkey')
+        prk = hmac.new(b'\0' * 32, b'mysecretverylongkey', hashlib.sha256).digest()
+        enc_key = hmac.new(prk, b'nxj-enc\x01', hashlib.sha256).digest()
+        raw = base64.urlsafe_b64decode(key.encrypt(b'hallo') + '==')
+        self.assertEqual(AESGCM(enc_key).decrypt(raw[:12], raw[12:], b'k'), b'hallo')
+
+    def test_aes256gcm_short_secret(self):
+        fed = Federation(config={'keys': {'k': {'type': 'aes256gcm', 'secret': 'kurz'}}}, start=False)
+        self.assertEqual(fed.keys, {})
+
 class DeploymentsFederationTest(unittest.TestCase):
 
     def make(self, send_to=None, remote=None):
@@ -244,6 +278,65 @@ class DeploymentsFederationTest(unittest.TestCase):
         res = dep.federation_hosts_op()
         self.assertFalse(res['send_to'])
         self.assertEqual([h['host'] for h in res['hosts']], ['h3'])
+
+
+
+class ProxyTest(unittest.TestCase):
+
+    def make_side(self, instances=None):
+        from nwebclient import runner as rr
+
+        class Echo(rr.BaseJobExecutor):
+            def execute(self, data):
+                if 'page' in data:
+                    return super().execute(data)
+                return {'success': True, 'echo': data}
+
+            def part_index(self, p, params={}):
+                p.div(self.link(self.part_index) + ' ' + params.get('q', ''))
+                p(self.action_btn({'type': self.type, 'op': 'x'}, label='X', hint='x'))
+
+        d = rr.LazyDispatcher()
+        cfg = {'keys': {'k': {'type': 'v4_inner_secret', 'secret': 's' * 32}}, 'instances': instances or []}
+        fed = Federation(config=cfg, start=False)
+        d.load_runner('federation', fed)
+        d.load_runner('runner_a', Echo('runner_a'))
+        return d, fed
+
+    def connect(self, local_fed, remote_d):
+        local_fed.send_job = lambda inst, job, key_name='': remote_d.execute(job)
+
+    def test_proxy_from_config(self):
+        remote_d, _ = self.make_side()
+        d, fed = self.make_side([{'host': '10.0.0.2', 'runner': {'runner_a': 'remote_runner_a'}}])
+        self.connect(fed, remote_d)
+        fed.register_proxies()
+        res = d.execute({'type': 'remote_runner_a', 'op': 'x', 'v': 1})
+        self.assertEqual(res['echo'], {'type': 'runner_a', 'op': 'x', 'v': 1})
+
+    def test_runners_and_add_proxy(self):
+        remote_d, _ = self.make_side()
+        d, fed = self.make_side([{'host': '10.0.0.2'}])
+        self.connect(fed, remote_d)
+        types = [row['type'] for row in fed.remote_runners(fed.instance('10.0.0.2'))]
+        self.assertEqual(types, ['runner_a'])
+        html = str(fed.page({fed.type: 'instance', 'instance': '10.0.0.2:7070'}))
+        self.assertIn('Als Proxy', html)
+        self.assertTrue(fed.add_proxy_op(instance='10.0.0.2', runner='runner_a')['success'] is False)  # Name belegt
+        self.assertTrue(fed.add_proxy_op(instance='10.0.0.2', runner='runner_a', name='ra2')['success'])
+        self.assertEqual(d.execute({'type': 'ra2', 'op': 'y'})['echo']['type'], 'runner_a')
+        self.assertIn('ra2', str(fed.page({fed.type: 'instance', 'instance': '10.0.0.2:7070'})))
+
+    def test_proxy_page(self):
+        remote_d, _ = self.make_side()
+        d, fed = self.make_side([{'host': '10.0.0.2', 'runner': {'runner_a': 'remote_runner_a'}}])
+        self.connect(fed, remote_d)
+        fed.register_proxies()
+        html = str(d.get_runner('remote_runner_a').page({'remote_runner_a': 'index', 'q': 'hallo'}))
+        self.assertIn('hallo', html)
+        self.assertIn('<div>?type=remote_runner_a&remote_runner_a=index& hallo</div>', html)
+        self.assertIn('exec_job({"type": "remote_runner_a", "op": "x"})', html)
+        self.assertIn('?type=remote_runner_a&remote_runner_a=sigs&', html)
 
 
 if __name__ == '__main__':

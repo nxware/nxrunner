@@ -34,6 +34,7 @@ Registrierte Runner (Entry-Points `nweb_runner` in `pyproject.toml`, ladbar übe
 | `joystick` | `nxrunner.hw.i2c:JoystickM5` | M5Stack Joystick 2 per I2C | `smbus2` |
 | `fs3000` | `nxrunner.hw.i2c:FS3000` | Renesas FS3000 Luftstromsensor per I2C | `smbus2` |
 | `elrs_display` | `nxrunner.hw.elrs:ElrsDisplay` | Kanalwerte eines ExpressLRS-Empfängers, Bindings auf Jobs | |
+| `lora_hat` | `nxrunner.hw.hats:WaveshareLoRaWanHat` | Waveshare SX1262 LoRaWAN/GNSS HAT als Meshtastic-Knoten (meshtasticd) | `meshtastic` |
 | `audio_convert` | `nxrunner.audio:Convert` | WAV nach MP3 konvertieren | `pydub` (+ ffmpeg) |
 | `pihole_api` | `nxrunner.apis:PiHoleApi` | Statistik eines Pi-hole 6 | `pihole6api` |
 | `trello` | `nxrunner.apis:Trello` | Boards eines Trello-Kontos | `py-trello` |
@@ -440,6 +441,30 @@ Renesas FS3000 Luftstromsensor (I2C-Adresse `0x28`). Varianten `1005` (0 - 7,23 
 | `op=setaction jobdef var` | alle 0,5 s einen Job mit der Geschwindigkeit (m/s) in `var` ausführen |
 
 Seite `page_flow`: Vollbild-Anzeige nur mit dem Flow-Wert (auch mobil), aktualisiert sich alle 0,5 s per SSE (`page_flow_stream`, Ereignisse `flow` und `error_msg`). Gemessen wird nur, solange eine Anzeige verbunden ist.
+
+### WaveshareLoRaWanHat
+
+`nxrunner.hw.hats:WaveshareLoRaWanHat(region=None, gps=True, setup=True, setup_boot=True, restart=True, cs=21, irq=16, busy=20, reset=18, ant_sw=6, spidev="spidev0.0", gps_port=None)`, type `lora_hat`, benötigt `meshtastic` und den Dienst `meshtasticd`
+
+Betreibt den Waveshare SX1262 LoRaWAN/GNSS HAT am Raspberry Pi mit Meshtastic (Linux Native, `meshtasticd`).
+Beim Laden wird eingerichtet und geprüft, jeder Schritt wird mit einer erklärenden Meldung geloggt:
+
+- `config.txt`: `dtparam=spi=on`, `dtoverlay=spi0-0cs`, `enable_uart=1`, auf dem Pi 5 zusätzlich `dtoverlay=uart0` (danach Neustart nötig)
+- `/etc/meshtasticd/config.d/waveshare-lorawan-hat.yaml`: SX1262, `DIO2_AS_RF_SWITCH`, Pins CS 21, IRQ 16, Busy 20, Reset 18, `SX126X_ANT_SW` 6 (BCM, wie `lora-waveshare-sxxx.yaml` von Meshtastic), GNSS an `/dev/ttyS0` (Pi 5: `/dev/ttyAMA0`)
+- Dienst `meshtasticd` aktivieren, bei geänderter Konfiguration neu starten
+- Region (Arg `region`, z.B. `EU_868`) setzen, solange am Knoten `UNSET` steht
+- Prüfungen: Linux, Raspberry Pi, config.txt, SPI, GPIO, GNSS/serielle Konsole, meshtasticd, HAT-Konfiguration, Konflikte, Dienst, API `localhost:4403`, Python-Modul
+
+Ohne root wird `sudo -n` verwendet. Nachrichten senden/empfangen: `MeshtasticBot(host="localhost")`.
+
+| Job | Beschreibung |
+|---|---|
+| `op=check` | alle Prüfungen ausführen |
+| `op=setup` | Konfiguration (erneut) einrichten |
+| `op=restart` | `meshtasticd` neu starten |
+| `op=set_region region` | LoRa-Region setzen |
+| `op=node_info` | Knoten-ID, Name und Region über die API |
+| `op=journal [lines=50]` | letzte Log-Zeilen von `meshtasticd` |
 
 ### ElrsDisplay
 
