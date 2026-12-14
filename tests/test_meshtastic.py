@@ -496,6 +496,66 @@ class MeshImageTestCase(unittest.TestCase):
         self.assertEqual(2, self.a.sent_images[res['id']]['resent'])
         self.assertEqual({'^all'}, set(self.ia.dests))     # auch die Nachsendung geht an alle
 
+    def test_airtime_budget_limits_image(self):
+        self.a.airtime.configure('EU_868', 'LONG_FAST')
+        self.a.airtime.update(9.0)                       # nur noch ca. 0 % frei (90 % Sicherheitsgrenze)
+        res = self.a.send_image(make_photo(), dest='^all')
+        self.assertFalse(res['success'])
+        self.assertIn('Sendezeit-Budget', res['message'])
+        self.assertEqual([], self.ia.sent)
+        self.a.airtime.update(6.0)                       # ca. 108 s frei: Qualitaet wird gesenkt
+        res = self.a.send_image(make_photo(), dest='^all', quality=60)
+        self.assertTrue(res['success'], res)
+        self.assertLess(res['quality'], 60)
+        self.assertLessEqual(res['airtime'], 108)
+
+    def test_own_telemetry_and_duty_limit(self):
+        self.a.airtime.configure('EU_868', 'LONG_FAST')
+        self.ia.myInfo = types.SimpleNamespace(my_node_num=1)
+        self.a.onReceive({'from': 1, 'fromId': '!00000001', 'decoded': {'portnum': 'TELEMETRY_APP',
+                          'telemetry': {'localStats': {'airUtilTx': 4.5, 'channelUtilization': 2.0}}}}, self.ia)
+        self.assertEqual(4.5, self.a.airtime.air_util_tx)
+        self.a.onReceive({'from': 1, 'decoded': {'portnum': 'ROUTING_APP', 'requestId': 7,
+                          'routing': {'errorReason': 'DUTY_CYCLE_LIMIT'}}}, self.ia)
+        self.assertEqual(0, self.a.airtime.left())
+        self.assertIn('Sendezeit-Budget', self.a.send_image(make_photo(), dest='^all')['message'])
+
+    def test_radio_page(self):
+        from nwebclient import base
+        from google.protobuf import descriptor_pb2
+        p = base.Page()
+        self.a.part_radio(p)
+        self.assertIn('nicht geladen', str(p))           # FakeIface ohne localNode
+        lora = descriptor_pb2.FieldDescriptorProto(name='lora', type=9)   # beliebige Protobuf-Nachricht
+        settings = types.SimpleNamespace(name='', uplink_enabled=False, downlink_enabled=False)
+        self.ia.localNode = types.SimpleNamespace(localConfig=types.SimpleNamespace(lora=lora), channels=[
+            types.SimpleNamespace(index=0, role='PRIMARY', settings=settings)])
+        self.a.radio_stats['localStats'] = {'airUtilTx': 1.5, 'numPacketsTx': 9}
+        p = base.Page()
+        self.a.part_radio(p)
+        html = str(p)
+        for text in ('TYPE_STRING', 'PRIMARY', 'numPacketsTx', 'LONG_FAST', '2.12 s'):
+            self.assertIn(text, html)
+
+    def test_nodes_page(self):
+        from nwebclient import base
+        now = time.time()
+        self.ia.nodes = {
+            '!00000001': {'num': 1, 'user': {'id': '!00000001', 'longName': 'Ich', 'shortName': 'ich'}, 'lastHeard': now},
+            '!00000002': {'num': 2, 'user': {'id': '!00000002', 'longName': 'Nah', 'shortName': 'nah',
+                                             'hwModel': 'TLORA_V2_1_1P6'}, 'lastHeard': now - 300, 'snr': 9.5,
+                          'hopsAway': 0, 'deviceMetrics': {'batteryLevel': 101},
+                          'position': {'latitude': 51.2, 'longitude': 6.8}},
+            '!00000003': {'num': 3, 'user': {'id': '!00000003', 'longName': 'Fern'}, 'lastHeard': now - 86400 * 3}}
+        self.ia.myInfo = types.SimpleNamespace(my_node_num=1)
+        p = base.Page()
+        self.a.part_nodes(p)
+        html = str(p)
+        for text in ('Bekannte Knoten (3)', 'eigener', 'erreichbar', 'still', 'vor 5 min', 'vor 3 d', 'USB',
+                     '51.20000, 6.80000', 'TLORA_V2_1_1P6'):
+            self.assertIn(text, html)
+        self.assertLess(html.index('Ich'), html.index('Nah'))  # zuletzt gehoert zuerst
+
     def test_text_message_listed(self):
         # echte Pakete enthalten zusaetzlich 'raw' (MeshPacket mit numerischem Port)
         raw = types.SimpleNamespace(decoded=types.SimpleNamespace(portnum=1))

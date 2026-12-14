@@ -31,6 +31,7 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | `image_min_complete` | 0.9 | Anteil des lückenlosen Anfangs, ab dem nichts nachgefordert wird |
 | `image_max_rounds` | 3 | maximale Nachforderungen je Bild (Empfänger) bzw. je Bild und Anfrager (Sender) |
 | `automations_file` | – | JSON-Datei für die Automations (periodische Nachrichten), ohne Angabe nur im Speicher |
+| `duty_cycle` | – | erlaubte Sendezeit in Prozent je Stunde, ohne Angabe aus der Region des Knotens (EU 10 %, sonst unbegrenzt), siehe [Sendezeit](#sendezeit) |
 | `max_payload` | 225 | Byte je Paket auf Port 256 beim Senden (höchstens 225), siehe [Größentest](#größentest) |
 
 > Der Typ hieß früher `meshtastic`. Bestehende Konfigurationen und Jobs mit `type: meshtastic` auf `mb` umstellen.
@@ -45,6 +46,8 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | Jobs | Job an einen Knoten senden, gesendete Jobs mit Ergebnissen, empfangene Jobs |
 | Bilder | Bild hochladen und senden, empfangene Bilder mit Vorschau während der Übertragung |
 | Automations | Periodic: Textnachrichten in festem Intervall senden, Inhalt fester Text oder Feld eines Jobs |
+| Nodes | alle Knoten aus der Node-DB des Geräts, zuletzt gehörte zuerst: Name, ID, Hardware, Rolle, zuletzt gehört, SNR, Hops, Batterie, Position, MQTT; in den letzten 2 h gehörte als „erreichbar“ markiert |
+| Funkstatus | Sendezeit-Budget (Preset, Region, Limit, genutzt, frei, Sendezeit je Paketgröße), alle Felder der LoRa-Konfiguration, Kanäle (ohne Schlüssel), letzte Telemetrie des eigenen Knotens |
 | Devices | verbundenes Gerät mit Trennen-Button; Meshtastic-Geräte an seriellen Ports, per mDNS im Netz und per Bluetooth LE |
 | GPIO | Remote Hardware (in Arbeit) |
 
@@ -115,6 +118,20 @@ eintragen; Empfänger setzen Bilder und Jobs unabhängig von der Paketgröße zu
 **Direktnachrichten** (Ziel `!id` statt `^all`, auch Job-Ergebnisse) verschlüsselt neuere Firmware zusätzlich per
 PKI mit dem Schlüssel des Empfängers; das kostet 12 Byte, 225-Byte-Pakete lehnt sie mit `TOO_LARGE` ab. Für
 Direktnachrichten nutzt der Bot daher 12 Byte weniger je Paket (213 Byte).
+
+## Sendezeit
+
+Im EU-868-Band darf ein Knoten höchstens **10 % einer Stunde** senden (ca. 6 min); ist das Budget verbraucht,
+lehnt die Firmware weitere Pakete mit `DUTY_CYCLE_LIMIT` ab. Ein volles Paket braucht auf LongFast ca. 2,1 s.
+Der Bot schätzt das Budget (`nxrunner/devices/meshtastic_airtime.py`):
+
+- Sendezeit je Paket nach der Semtech-Formel aus Preset bzw. SF, Bandbreite und Coding Rate der LoRa-Konfiguration
+  (beim Verbinden gelesen, sonst LongFast ohne Limit);
+- genutzt = das Größere aus `airUtilTx` der eigenen Telemetrie und der Sendezeit der selbst gesendeten Pakete der
+  letzten Stunde; eingeplant werden 90 % des Limits, nach einem `DUTY_CYCLE_LIMIT` gilt das Budget 2 min als erschöpft.
+
+Bilder werden notfalls mit niedrigerer Qualität erzeugt, damit sie ins Budget passen, sonst lehnt der Bot ab.
+Jobs, die nicht passen, werden abgelehnt; Nachsendungen werden auf das Budget gekürzt.
 
 ## Jobs (Kennung `nJ`)
 
