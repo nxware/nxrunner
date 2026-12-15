@@ -61,15 +61,11 @@ class MeshtasticRadioPages:
         a = self.airtime
         p.prop("Preset", w.s(a.preset) + f" (SF {a.params[0]}, {a.params[1]:g} kHz, CR 4/{a.params[2]})")
         p.prop("Region", w.s(a.region or 'unbekannt'))
-        limit = a.limit()
-        p.prop("Limit", "keins" if limit is None else f"{limit:g} % je Stunde ({int(limit * 36)} s)")
-        p.prop("Genutzt (letzte Stunde)", f"ca. {int(a.used())} s (eigene Pakete {int(a.own_seconds())} s, "
-                                          f"Telemetrie {int(a.telemetry_seconds())} s)")
-        if limit is not None:
-            left = a.left()
-            kind = 'success' if left > 120 else ('warn' if left > 0 else 'error')
-            p.prop("Frei", w.badge(f"ca. {int(left)} s ≈ {a.packets_left(self.max_payload)} volle Pakete", kind=kind,
-                                   hint="Mit 90 % Sicherheitsabstand; nach DUTY_CYCLE_LIMIT 2 min gesperrt"))
+        air_util = (getattr(self, 'radio_stats', {}).get('localStats') or {}).get('airUtilTx')
+        p.prop("Sendezeit letzte Stunde", '-' if air_util is None else
+               f"{air_util:.2f} % (Telemetrie, das Limit prüft die Firmware, in EU 10 %)")
+        p.prop("Duty Cycle", (self.duty_text() or w.badge("senden erlaubt", kind='success')) +
+               f" – {self.duty_errors}× DUTY_CYCLE_LIMIT, Pause je Meldung {self.duty_pause:g} s")
         rows = [['Nutzdaten', 'Rundsendung', 'Direktnachricht (PKI)']]
         rows += [[f"{n} B", f"{a.packet_airtime(n):.2f} s", f"{a.packet_airtime(n, True):.2f} s"]
                  for n in AIRTIME_SIZES]

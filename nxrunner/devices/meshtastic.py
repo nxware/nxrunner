@@ -29,12 +29,13 @@ from nwebclient import base
 from nwebclient import web as w
 from nwebclient import dev
 
-from nxrunner.devices.meshtastic_airtime import AirtimeBudget, DEFAULT_PRESET
+from nxrunner.devices.meshtastic_airtime import LoraAirtime, DEFAULT_PRESET
 from nxrunner.devices.meshtastic_ui import MeshtasticRadioPages
 
 MDNS_SERVICE = '_meshtastic._tcp.local.'
 MAX_MESSAGES = 25
 MAX_PACKETS = 200                   # Eintraege im Paket-Log
+MAX_DUTY_RETRIES = 60                # Wiederholungen je Paket nach DUTY_CYCLE_LIMIT (bei 60 s Pause ca. 1 h)
 MAX_TRACKED = 1000                  # gemerkte IDs gesendeter Pakete (Zuordnung von Routing-Fehlern)
 PACKET_OK, PACKET_WARN, PACKET_ERROR = 'ok', 'warn', 'error'
 PACKET_LEVEL = {PACKET_OK: 0, PACKET_WARN: 1, PACKET_ERROR: 2}
@@ -181,7 +182,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
     def __init__(self, host=None, port=None, max_fragments=16, max_age=600, fragment_delay=3.0,
                  image_quality=30, max_image_fragments=200, image_resend_timeout=20, image_min_complete=0.9,
                  image_max_rounds=3, automations_file=None, max_payload=MAX_PAYLOAD,
-                 duty_cycle=None):
+                 duty_pause=60):
         """
         :param max_fragments: maximale Pakete je Nachricht (Job oder Ergebnis)
         :param max_age: s, aeltere Nachrichten (Fernet-Zeitstempel des Senders) werden verworfen, None = aus
@@ -196,7 +197,8 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         :param automations_file: JSON-Datei fuer die Automations (periodische Nachrichten), None = nur im Speicher
         :param max_payload: Byte je Paket auf Port 256 (hoechstens 225); kleiner waehlen, wenn grosse Pakete nicht
                             ankommen, die Grenze misst op size_test. Empfaenger brauchen keine Einstellung.
-        :param duty_cycle: erlaubte Sendezeit in Prozent je Stunde, None = aus der Region des Knotens (EU 10 %)
+        :param duty_pause: s, die nach DUTY_CYCLE_LIMIT des Geraets mit dem Senden gewartet wird; abgelehnte Pakete
+                           werden danach erneut gesendet (die Pruefung macht allein die Firmware)
         """
         super().__init__('mb')
         self.iface = None
@@ -210,7 +212,12 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         self.receive_count = 0
         self.max_fragments = int(max_fragments)
         self.max_payload = max(32, min(int(max_payload), MAX_PAYLOAD))
-        self.airtime = AirtimeBudget(duty_cycle)
+        self.airtime = LoraAirtime()             # nur Anzeige der Sendezeit je Paket
+        self.duty_pause = float(duty_pause)
+        self.duty_paused_until = 0.0
+        self.duty_errors = 0
+        self._duty_retry = []                   # nach DUTY_CYCLE_LIMIT erneut zu sendende Pakete (tracked-Infos)
+        self._duty_retry_running = False
         self.radio_stats = {}                   # letzte Telemetrie des eigenen Knotens je Art
         self.fragment_chunk = self.max_payload - len(JOB_MAGIC) - FRAGMENT_HEADER.size
         self.image_chunk = self.max_payload - len(IMAGE_MAGIC) - IMAGE_HEADER.size
@@ -456,7 +463,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
             self.emit_event('on_message', message=f'{packet}')
 
     def check_telemetry(self, packet):
-        """ airUtilTx der eigenen Telemetrie fuer das Sendezeit-Budget merken """
+        """ letzte Telemetrie des eigenen Knotens fuer die Seite Funkstatus merken """
         decoded = packet.get('decoded') or {}
         if decoded.get('portnum') != 'TELEMETRY_APP' or packet.get('from') != self.my_node_num():
             return
@@ -466,8 +473,6 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
             if not stats:
                 continue
             self.radio_stats[key] = dict(stats, time=datetime.now())
-            if stats.get('airUtilTx') is not None:
-                self.airtime.update(stats['airUtilTx'])
 
     def check_routing(self, packet, entry):
         """ ROUTING_APP mit errorReason: das Funkmodul meldet, dass ein Paket nicht gesendet/zugestellt wurde """
@@ -478,23 +483,28 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         reason = (decoded.get('routing') or {}).get('errorReason')
         if reason and reason != 'NONE':
             request_id = decoded.get('requestId')
+            info = self.reject_packet(request_id, reason)
+            note = f"Routing-Fehler {reason} für " + (info['label'] if info else f"Paket {request_id}")
             if reason == 'DUTY_CYCLE_LIMIT':
-                self.airtime.mark_exhausted()
-            label = self.reject_packet(request_id, reason)
-            self.mark_packet(entry, PACKET_ERROR, f"Routing-Fehler {reason} für " +
-                             (label or f"Paket {request_id}"))
+                self.duty_limit_hit()
+                if info is not None and self.retry_later(info):
+                    note += f", wird nach der Pause erneut gesendet"
+            self.mark_packet(entry, PACKET_ERROR, note)
 
-    def track_packet(self, packet_id, label, track=None):
-        """ ID eines gesendeten Pakets merken, um spaetere Routing-Fehler zuordnen zu koennen """
+    def track_packet(self, packet_id, label, track=None, resend=None, retries=0):
+        """
+        ID eines gesendeten Pakets merken, um spaetere Routing-Fehler zuordnen zu koennen
+        :param resend: (Paket, Ziel, Port) zum erneuten Senden nach DUTY_CYCLE_LIMIT
+        """
         if packet_id is None:
             return
         with self._lock:
-            self._tracked[packet_id] = dict(label=label, track=track)
+            self._tracked[packet_id] = dict(label=label, track=track, resend=resend, retries=retries)
             while len(self._tracked) > MAX_TRACKED:
                 self._tracked.popitem(last=False)
 
     def reject_packet(self, packet_id, reason):
-        """ Routing-Fehler beim gesendeten Paket vermerken, :return: dessen Beschreibung oder None """
+        """ Routing-Fehler beim gesendeten Paket vermerken, :return: dessen tracked-Info oder None """
         with self._lock:
             info = self._tracked.get(packet_id)
             if info is None:
@@ -503,7 +513,63 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
             if track is not None:
                 rejected = track.setdefault('rejected', {})
                 rejected[reason] = rejected.get(reason, 0) + 1
-        return info['label']
+        return info
+
+    # --- Duty Cycle: die Firmware prueft, der Bot wartet nur -----------------------------------------
+
+    def duty_limit_hit(self):
+        """ DUTY_CYCLE_LIMIT vom Geraet: duty_pause lang nichts senden """
+        with self._lock:
+            self.duty_errors += 1
+            self.duty_paused_until = max(self.duty_paused_until, time.time() + self.duty_pause)
+        self.info(f"DUTY_CYCLE_LIMIT: Senden pausiert bis {datetime.fromtimestamp(self.duty_paused_until):%H:%M:%S}")
+
+    def duty_wait(self) -> float:
+        """ s bis zum Ende der Pause, 0 = senden erlaubt """
+        return max(0.0, self.duty_paused_until - time.time())
+
+    def wait_for_duty(self):
+        while self.duty_wait() > 0:
+            time.sleep(min(self.duty_wait(), 1.0))
+
+    def retry_later(self, info) -> bool:
+        """ abgelehntes Paket nach der Pause erneut senden, :return: False bei zu vielen Versuchen """
+        if info.get('resend') is None or info.get('retries', 0) >= MAX_DUTY_RETRIES:
+            return False
+        with self._lock:
+            self._duty_retry.append(info)
+            if self._duty_retry_running:
+                return True
+            self._duty_retry_running = True
+        threading.Thread(target=self._duty_retry_loop, name='mb_duty_retry', daemon=True).start()
+        return True
+
+    def _duty_retry_loop(self):
+        while True:
+            self.wait_for_duty()
+            with self._lock:
+                if not self._duty_retry:
+                    self._duty_retry_running = False
+                    return
+                info = self._duty_retry.pop(0)
+            frag, dest, port = info['resend']
+            try:
+                sent = self.iface.sendData(frag, destinationId=dest, portNum=port)
+                self.track_packet(getattr(sent, 'id', None), info['label'], info['track'], info['resend'],
+                                  info.get('retries', 0) + 1)
+            except Exception as e:
+                self.error(f"Wiederholung von {info['label']} fehlgeschlagen: {e}")
+            if self.fragment_delay > 0:
+                time.sleep(self.fragment_delay)
+
+    def duty_text(self) -> str:
+        """ Hinweis fuer die Oberflaeche, leer wenn nicht pausiert und nichts wartet """
+        waiting = len(self._duty_retry)
+        if self.duty_wait() <= 0 and not waiting:
+            return ''
+        until = datetime.fromtimestamp(self.duty_paused_until).strftime('%H:%M:%S')
+        return w.badge(f"DUTY_CYCLE_LIMIT: Senden pausiert bis {until}, {waiting} Pakete warten", kind='warn',
+                       hint="Die Firmware hat die erlaubte Sendezeit erreicht; danach wird erneut gesendet")
 
     @staticmethod
     def rejected_text(entry) -> str:
@@ -662,9 +728,6 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         if len(frags) > self.max_fragments:
             return self.fail(f"Nachricht zu gross: {len(frags)} Pakete, erlaubt {self.max_fragments}",
                              fragments=len(frags))
-        error = self.budget_error(len(frags), max(len(f) for f in frags), dest)
-        if error:
-            return self.fail(error, fragments=len(frags))
         entry = None
         if ref is None:
             entry = dict(time=datetime.now(), dest=dest, job=job, fragments=len(frags), size=len(token), replies=[])
@@ -676,16 +739,6 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         threading.Thread(target=self._send_fragments, args=(frags, dest, JOB_PORT, None, entry, label),
                          daemon=True).start()
         return self.success(id=msg_id, fragments=len(frags), size=len(token))
-
-    def budget_error(self, count: int, size: int, dest):
-        """ Fehlermeldung, wenn count Pakete mit size Byte nicht mehr ins Sendezeit-Budget passen, sonst None """
-        direct = not self.is_broadcast(dest)
-        left = self.airtime.packets_left(size, direct)
-        if left is None or count <= left:
-            return None
-        need = count * self.airtime.packet_airtime(size, direct)
-        return (f"Sendezeit-Budget reicht nicht: {count} Pakete brauchen ca. {int(need)} s, frei sind noch "
-                f"{left} Pakete ({self.airtime.status()}). Später erneut versuchen oder kleiner senden.")
 
     @staticmethod
     def is_broadcast(dest) -> bool:
@@ -709,9 +762,10 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
             if i > 0 and delay > 0:
                 time.sleep(delay)
             try:
+                self.wait_for_duty()
                 sent = self.iface.sendData(frag, destinationId=dest, portNum=port)
-                self.airtime.note(len(frag), not self.is_broadcast(dest))
-                self.track_packet(getattr(sent, 'id', None), f"{label} Paket {i + 1}/{len(frags)}", track)
+                self.track_packet(getattr(sent, 'id', None), f"{label} Paket {i + 1}/{len(frags)}", track,
+                                  (frag, dest, port))
             except Exception as e:
                 self.error(f"Senden von Paket {i + 1}/{len(frags)} fehlgeschlagen: {e}")
                 if progress is not None:
@@ -730,17 +784,14 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         if not self.is_connected():
             return self.fail("Nicht verbunden")
         chunk = self.chunk_for(dest, self.image_chunk)
-        limit = self.image_packet_limit(dest)
-        if limit < 1:
-            return self.fail(self.budget_error(1, self.max_payload, dest))
         try:
-            jpeg, size, q = prepare_image(data, quality=quality or self.image_quality, max_bytes=limit * chunk)
+            jpeg, size, q = prepare_image(data, quality=quality or self.image_quality,
+                                          max_bytes=self.max_image_fragments * chunk)
         except Exception as e:
             return self.fail(f"Bild nicht lesbar: {e}")
         count = -(-len(jpeg) // chunk)
-        if count > limit:
-            return self.fail(self.budget_error(count, self.max_payload, dest) or
-                             f"Bild zu gross: {count} Pakete, erlaubt {self.max_image_fragments}")
+        if count > self.max_image_fragments:
+            return self.fail(f"Bild zu gross: {count} Pakete, erlaubt {self.max_image_fragments}")
         img_id = secrets.randbits(16)
         frags = [image_fragment(img_id, jpeg, i, count, chunk) for i in range(count)]
         entry = dict(time=datetime.now(), dest=dest, jpeg=jpeg, size=size, quality=q, fragments=count, sent=0,
@@ -754,11 +805,6 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         return self.success(id=img_id, bytes=len(jpeg), fragments=count, width=size[0], height=size[1], quality=q,
                             seconds=round(count * max(self.fragment_delay, 0.1)),
                             airtime=round(count * self.airtime.packet_airtime(self.max_payload, dest not in BROADCAST)))
-
-    def image_packet_limit(self, dest) -> int:
-        """ hoechstens so viele Pakete je Bild: max_image_fragments und das freie Sendezeit-Budget """
-        left = self.airtime.packets_left(self.max_payload, not self.is_broadcast(dest))
-        return self.max_image_fragments if left is None else min(self.max_image_fragments, left)
 
     def execute_send_image(self, data):
         """ data = Bild als Base64 oder Data-URL """
@@ -883,11 +929,6 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
                 indices.extend(range(start, min(start + n, count)))
             indices = sorted(set(indices))[:count]
             target = '^all' if self.is_broadcast(entry['dest']) else requester
-            allowed = self.airtime.packets_left(self.max_payload, target != '^all')
-            if allowed is not None and allowed < len(indices):
-                indices = indices[:allowed]
-                if not indices:
-                    return f"Nachforderung für Bild {img_id}: Sendezeit-Budget erschöpft, nichts nachgesendet"
             entry['resent'] += len(indices)
             frags = [image_fragment(img_id, entry['jpeg'], i, count, entry.get('chunk', IMAGE_DATA)) for i in indices]
         self.info(f"Sende {len(frags)} Pakete von Bild {img_id} erneut an {packet.get('fromId')}")
@@ -1036,7 +1077,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
                                        params=(lora.spread_factor, lora.bandwidth, lora.coding_rate))
             self.info(f"LoRa: {self.airtime.status()}")
         except Exception as e:
-            self.info(f"LoRa-Konfiguration nicht lesbar, nehme {DEFAULT_PRESET} ohne Sendezeit-Limit an: {e}")
+            self.info(f"LoRa-Konfiguration nicht lesbar, nehme {DEFAULT_PRESET} an: {e}")
 
     def my_node_num(self):
         try:
@@ -1168,7 +1209,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
               ("Bilder", self.link(self.part_images), f"Bilder über Port {IMAGE_PORT} senden und empfangen"),
               ("Automations", self.link(self.part_automations), "Periodische Nachrichten"),
               ("Nodes", self.link(self.part_nodes), "Alle bekannten Knoten, erreichbare markiert"),
-              ("Funkstatus", self.link(self.part_radio), "LoRa-Einstellungen, Sendezeit-Budget und Telemetrie"),
+              ("Funkstatus", self.link(self.part_radio), "LoRa-Einstellungen, Sendezeit und Telemetrie"),
               ("Devices", self.link(self.part_devices), "Verfügbare Meshtastic-Geräte"),
               ("GPIO", self.link(self.part_gpios), "Remote Hardware"),
               active=active)
@@ -1253,6 +1294,8 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         with p.section(h=f"Eingehende Pakete (letzte {MAX_PACKETS})"):
             p.prop("Empfangen", self.receive_count)
             p.prop("Fehlerhaft", self.packet_errors)
+            if self.duty_text():
+                p(self.duty_text())
             p(w.a("Alle", self.link(self.part_packets), hint="Alle eingehenden Pakete anzeigen") + ' | ' +
               w.a(f"Nur fehlerhafte/verworfene ({len(bad)})", self.link(self.part_packets, filter='errors'),
                   hint="Nur Pakete mit Fehler oder Warnung anzeigen") + ' ' +
@@ -1324,7 +1367,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
             p.div(f"Das Bild wird auf {IMAGE_MAX_EDGE} px (längste Kante) verkleinert, als progressive JPEG "
                   f"stark komprimiert und in Paketen zu {self.image_chunk} Byte über Port {IMAGE_PORT} gesendet "
                   f"(max_payload {self.max_payload}).")
-            p.prop("Sendezeit", w.s(self.airtime.status(self.max_payload)))
+            p.prop("Sendezeit", w.s(self.airtime.status(self.max_payload)) + ' ' + self.duty_text())
             p.js_ready('nx_initFileDragArea("dropZone", "image_data");')
             p.dropzone('dropZone', "Bild hier ablegen")
             p(f'<div><input type="file" accept="image/*" onchange="mb_image_pick(this)"> '
@@ -1506,7 +1549,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         with p.section(h="Meshtastic"):
             self.part_status(p)
             p.prop("Receive Count", self.receive_count)
-            p.prop("Sendezeit", w.s(self.airtime.status(self.max_payload)))
+            p.prop("Sendezeit", w.s(self.airtime.status(self.max_payload)) + ' ' + self.duty_text())
             p.form_input('message', "Message", id='message')
             p(self.action_btn_parametric("Send", dict(type=self.type, message='#message')))
             p(w.s(self.last))

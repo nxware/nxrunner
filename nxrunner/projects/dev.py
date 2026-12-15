@@ -1253,6 +1253,7 @@ class ProjectDir(NWebDB, r.BaseJobExecutor):
         return w.a(rel_path, self.link(self.part_file, path=rel_path, **kwargs))
 
     def part_files(self, p: base.Page, params={}):
+        self.nav(p, "Files")
         for f in self.glob():
             p.div(self.link_file(self.to_rel_path(f)))
 
@@ -1339,6 +1340,7 @@ class ProjectDir(NWebDB, r.BaseJobExecutor):
         return self.success(f'{len(missing)} fehlende Monate werden ermittelt', status=self._backfill.status)
 
     def part_metrics_history(self, p: base.Page, params={}):
+        self.nav(p, "Metrics")
         history = self.metrics_history_store()
         backfill = getattr(self, '_backfill', None)
         HistoryView(self, params).render(p, history.rows() if history is not None else None,
@@ -1356,16 +1358,19 @@ class ProjectDir(NWebDB, r.BaseJobExecutor):
         return {'success': True, **res}
 
     def part_metrics(self, p: base.Page, params={}):
+        self.nav(p, "Metrics")
         m = self.code_metrics(refresh='refresh' in params)
         mv.MetricsView(self, params).render(p, m, self._metrics_cache[0])
 
     def part_file(self, p: base.Page, params={}):
+        self.nav(p, "Files")
         # TODO Syntaxhighlighting etc.
         apath = self.path + '/' + params['path']
         p.h2(params['path'])
         p.pre(u.file_get_text(apath))
 
     def part_search(self, p: base.Page, params={}):
+        self.nav(p, "Search in Files")
         use_exclude_filter = _exclude_filter_param(params)
         with p.t('form'):
             p.form_input('q', "Search", value=w.s(params.get('q', '')))
@@ -1386,18 +1391,26 @@ class ProjectDir(NWebDB, r.BaseJobExecutor):
             res = res[1:]
         return res
 
+    def nav_items(self) -> list:
+        """ Eintraege (Titel, URL, Tooltip) der Navigation, Unterklassen koennen weitere ergaenzen """
+        return [("Projekt", self.link(self.part_index), "Übersicht und Aktionen des Projekts"),
+                ("Files", self.link(self.part_files), "Alle Dateien des Projekts"),
+                ("ToDo", self.link(self.part_tasks), "TODO-Kommentare in Quelltext und Dokumentation"),
+                ("ReadMe", self.link('readme'), "README des Projekts anzeigen"),
+                ("CodeServer", self.link(self.part_codeserver),
+                 "VS Code im Browser für dieses Projekt (startet bei Bedarf einen Docker-Container)"),
+                ("Search in Files", self.link(self.part_search), "Dateiinhalte durchsuchen"),
+                ("Metrics", self.link(self.part_metrics), "Code-Metriken des Projekts")]
+
+    def nav(self, p: base.Page, active=None):
+        """ obere Navigation eines Projekts, active = Titel der aktuellen Seite """
+        p.nav(*self.nav_items(), active=active)
+
     def part_index(self, p: base.Page, params={}):
+        self.nav(p, "Projekt")
         with p.section():
             p.prop("Path", self.path)
             p.prop("Exclude", ', '.join(self.exclude_filter))
-            p.ul([
-                w.a("Files", self.link('files')),
-                w.a("ToDo", self.link('tasks')),
-                w.a("ReadMe", self.link('readme')),
-                w.a("CodeServer", self.link('codeserver')),
-                w.a("Search in Files", self.link(self.part_search)),
-                w.a("Metrics", self.link(self.part_metrics)),
-            ])
         if self.exists('.git'):
             self.show_git(p, params)
         if self.exists('.gitlab-ci.yml'):
@@ -1488,6 +1501,7 @@ class ProjectDir(NWebDB, r.BaseJobExecutor):
         p.pre(w.s(c.logs()))
 
     def part_tasks(self, p: base.Page, params={}):
+        self.nav(p, "ToDo")
         try:
             context = max(0, int(params.get('context', self.TASK_CONTEXT_LINES)))
         except ValueError:
@@ -1518,10 +1532,12 @@ class ProjectDir(NWebDB, r.BaseJobExecutor):
 
     def page_readme(self, params={}):
         p = b.Page(owner=self)
+        self.nav(p, "ReadMe")
         p.markdown(self.readme_text())
         return p.nxui()
 
     def part_codeserver(self, p: base.Page, params={}):
+        self.nav(p, "CodeServer")
         p.h1("CodeServer")
         from nxrunner.linux import Docker
         d = Docker()
@@ -1798,7 +1814,119 @@ class GitRepo(ProjectDir):
                 res.append({'name': remote['name'], 'title': self.WEB_HOSTS.get(host, host), 'url': url})
         return res
 
+    def nav_items(self) -> list:
+        return [*super().nav_items(), ("Git", self.link(self.part_git), "Status, Remotes und Push an alle Remotes")]
+
+    PUSH_TIMEOUT = 120
+
+    def git_run(self, *args, timeout: int = 30) -> subprocess.CompletedProcess:
+        """ git im Projektverzeichnis ausfuehren, ohne Passwortabfrage (wuerde den Server blockieren) """
+        return subprocess.run(['git', *args], cwd=self.path, capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', stdin=subprocess.DEVNULL, timeout=timeout,
+                              env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+
+    def current_branch(self) -> Optional[str]:
+        """ Name des aktuellen Branches, None bei detached HEAD """
+        res = self.git_run('symbolic-ref', '--quiet', '--short', 'HEAD')
+        return res.stdout.strip() or None
+
+    def remote_names(self) -> List[str]:
+        """ Namen der Remotes ohne Doppelte (ein Remote kann mehrere URLs haben) """
+        return list(dict.fromkeys(remote['name'] for remote in self.remotes()))
+
+    def remote_state(self, remote: str, branch: Optional[str]) -> str:
+        """ Stand des Branches gegenueber dem Remote (ohne fetch), z.B. ``↑1 ↓2`` oder ``✓`` """
+        if branch is None:
+            return '-'
+        res = self.git_run('rev-list', '--left-right', '--count', f'refs/remotes/{remote}/{branch}...HEAD')
+        if res.returncode != 0:
+            return 'Branch dort nicht bekannt'
+        behind, ahead = map(int, res.stdout.split())
+        return ' '.join([f'↑{ahead}'] * (ahead > 0) + [f'↓{behind}'] * (behind > 0)) or '✓'
+
+    @r.op("Aktuellen Branch zu einem Remote pushen (git push remote branch), ohne Commit und ohne force",
+          success={'lines': list, 'exit_code': int}, fail={'lines': list})
+    def push_remote(self, remote: str):
+        if remote not in self.remote_names():
+            return self.fail(f'Unbekanntes Remote: {remote}', lines=[])
+        branch = self.current_branch()
+        if branch is None:
+            return self.fail('Kein Branch ausgecheckt (detached HEAD)', lines=[])
+        try:
+            res = self.git_run('push', remote, f'refs/heads/{branch}', timeout=self.PUSH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return self.fail(f'git push {remote}: timeout', lines=[])
+        lines = (res.stdout + res.stderr).splitlines()
+        if res.returncode != 0:
+            return self.fail(f'git push {remote} failed', lines=lines, exit_code=res.returncode)
+        return self.success(f'{branch} -> {remote}', lines=lines, exit_code=0)
+
+    @r.op("Aktuellen Branch zu allen Remotes pushen, ohne Commit und ohne force; "
+          "schlaegt ein Remote fehl, werden die uebrigen trotzdem gepusht",
+          success={'results': dict}, fail={'failed': list, 'results': dict})
+    def push_to_all(self):
+        names = self.remote_names()
+        if not names:
+            return self.fail('Keine Remotes vorhanden', failed=[], results={})
+        results = {name: self.push_remote(name) for name in names}
+        failed = [name for name, res in results.items() if not res['success']]
+        message = f'{len(names) - len(failed)} / {len(names)} Remotes gepusht'
+        if failed:
+            return self.fail(message + ', fehlgeschlagen: ' + ', '.join(failed), failed=failed, results=results)
+        return self.success(message, results=results)
+
+    def part_git(self, p: base.Page, params={}):
+        """ Git-Seite: Status, Remotes mit Push, weitere Auswertungen """
+        self.nav(p, "Git")
+        with p.section(h="Status"):
+            self.show_status(p)
+        with p.section(h="Remotes"):
+            self.show_remotes(p, params)
+        with p.section(h="Auswertungen"):
+            p.ul(self.git_links())
+        with p.section(h="Result"):
+            p.pre('', id='result')
+
+    def show_remotes(self, p: base.Page, params={}):
+        """ Tabelle aller Remotes und Button Push to all """
+        remotes = self.remotes()
+        if not remotes:
+            p.div("Keine Remotes vorhanden.")
+            return
+        branch = self.current_branch()
+        states = {name: self.remote_state(name, branch) for name in self.remote_names()}
+        p(self.action_btn(dict(title="Push to all", type=self.type, op='push_to_all'),
+                          hint="Aktuellen Branch zu allen Remotes pushen (ohne Commit, ohne force)"))
+        p.grid(remotes, [
+            w.Grid.col('name', "Name"),
+            w.Grid.col('url', "URL", html=True, value=lambda rm: self.remote_url_html(rm['url'])),
+            w.Grid.col('state', '<span title="↑ ahead, ↓ behind, ✓ gleichauf; Stand des letzten fetch/push">Stand</span>',
+                       sortable=False, value=lambda rm: states[rm['name']]),
+            w.Grid.col('actions', "Aktionen", html=True, sortable=False, value=lambda rm: self.action_btn(
+                dict(title="Push", type=self.type, op='push_remote', remote=rm['name']),
+                hint=f"Aktuellen Branch zu {rm['name']} pushen")),
+        ], params)
+
+    @classmethod
+    def remote_url_html(cls, url: str) -> str:
+        """ Remote-URL ohne Zugangsdaten, verlinkt mit der Webseite des Repos (falls bekannt) """
+        text = html.escape(re.sub(r'^(https?://)[^/@]+@', r'\1', url))
+        web = cls.remote_web_url(url)
+        if web is None:
+            return text
+        return f'<a href="{html.escape(web)}" target="_blank" rel="noopener" title="Webseite des Repos öffnen">{text}</a>'
+
+    def git_links(self) -> list:
+        return [w.a("Status", self.link('status'), hint="Branch, Commit und geänderte Dateien"),
+                w.a("Blame Lines", self.link('linestat'), hint="Anzahl der Zeilen je Autor"),
+                w.a("By Author", self.link('byauthor'), hint="Zeilen nach Autor gruppiert"),
+                w.a("Authors", self.link('authors'), hint="Alle Autoren der Commits")]
+
     def part_status(self, p: base.Page, params={}):
+        self.nav(p, "Git")
+        self.show_status(p)
+
+    def show_status(self, p: base.Page):
         s = self.status()
         p.prop("Branch", s['branch'] if s['branch'] is not None else "(detached)")
         p.prop("Commit", f"{(s['commit'] or '-')[:8]} {s['message'] or ''}")
@@ -1835,13 +1963,7 @@ class GitRepo(ProjectDir):
     def part_index(self, p: base.Page, params={}):
         super().part_index(p, params)
         with p.section(h="Git"):
-            p.ul([
-                w.a("Status", self.link('status')),
-                w.a("Blame Lines", self.link('linestat')),
-                w.a("By Author", self.link('byauthor')),
-                w.a("Authors", self.link('authors')),
-                w.a("Remote", self.link('remote'))
-            ])
+            p.ul([w.a("Git", self.link(self.part_git), hint="Remotes und Push to all"), *self.git_links()])
         self.show_gitlab(p)
         self.part_deployments(p, params)
 
@@ -1913,16 +2035,14 @@ class GitRepo(ProjectDir):
             except Exception as e:
                 self.error(f"Deployments von {runner.type}: {e}")
 
-    def part_remote(self, p: base.Page, params={}):
-        for r in self.repo.remotes:
-            p.div("" + r.name + " " + r.url)
-
     def part_authors(self, p: base.Page, params={}):
+        self.nav(p, "Git")
         commits = list(self.repo.iter_commits())
         authors = list(set(map(lambda c: c.author.email, commits)))
         p.ul(list(map(lambda a: a + ": " + w.a("Blame", self.link('byoneauthor', 'author=' + a)), authors)))
 
     def part_byauthor(self, p: base.Page, params={}):
+        self.nav(p, "Git")
         blames = self.blame_all(source=True, doc=True, rev=params.get('rev', 'HEAD'))
         authors = blames.unique('author')
         for author in authors:
@@ -1936,6 +2056,7 @@ class GitRepo(ProjectDir):
                     p.pre(blame.text())
 
     def part_byoneauthor(self, p: base.Page, params={}):
+        self.nav(p, "Git")
         blames = self.blame_all(source=True, doc=True, rev=params.get('rev', 'HEAD'))
         authors = blames.unique('author')
         author = params.get('author', '')
@@ -1949,6 +2070,7 @@ class GitRepo(ProjectDir):
                 p.pre(blame.text())
 
     def part_linestat(self, p: base.Page, params={}):
+        self.nav(p, "Git")
         # TODO chartjs
         data = self.linestat(params.get('rev', 'HEAD'))
         p.barchart(data)

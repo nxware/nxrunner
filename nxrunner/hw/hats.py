@@ -47,6 +47,7 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         - /etc/meshtasticd/config.d/waveshare-lorawan-hat.yaml mit den Pins des HATs (und GNSS)
         - Dienst meshtasticd aktivieren und bei geaenderter Konfiguration neu starten
         - Region setzen (Arg region, z.B. EU_868), solange am Knoten keine gesetzt ist
+        - mit bot=True einen MeshtasticBot(host="localhost") anlegen, sobald alles bereit ist
 
       op=check                       alle Pruefungen ausfuehren
       op=setup                       Konfiguration (erneut) einrichten
@@ -54,8 +55,9 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
       op=set_region region           LoRa-Region setzen (EU_868, US, ...)
       op=node_info                   Knoten-ID, Name und Region ueber die API (localhost:4403)
       op=journal [lines]             letzte Log-Zeilen von meshtasticd
+      op=create_bot                  MeshtasticBot(host="localhost") als Runner bot_type (mb) anlegen
 
-      Nachrichten senden/empfangen: MeshtasticBot mit host="localhost" (type mb)
+      Nachrichten senden/empfangen: MeshtasticBot mit host="localhost" (type mb), Args fuer ihn in bot_args
     """
 
     MODULES = ['meshtastic']
@@ -72,7 +74,8 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
 
     def __init__(self, region: str = None, gps: bool = True, setup: bool = True, setup_boot: bool = True,
                  restart: bool = True, cs: int = 21, irq: int = 16, busy: int = 20, reset: int = 18,
-                 ant_sw: int = 6, spidev: str = 'spidev0.0', gps_port: str = None, args=None):
+                 ant_sw: int = 6, spidev: str = 'spidev0.0', gps_port: str = None, bot: bool = False,
+                 bot_type: str = 'mb', bot_args: dict = None, args=None):
         super().__init__('lora_hat')
         self.region = region
         self.gps = str(gps).lower() not in ('false', '0', 'no')
@@ -84,6 +87,9 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         self.spidev = spidev
         # GNSS-UART: Pi 5 /dev/ttyAMA0, aeltere Modelle /dev/ttyS0 (Meshtastic-Doku Raspberry Pi)
         self.gps_port = gps_port or ('/dev/ttyAMA0' if self.is_pi5() else '/dev/ttyS0')
+        self.bot = str(bot).lower() not in ('false', '0', 'no')
+        self.bot_type = bot_type
+        self.bot_args = dict(bot_args or {})
         self.messages = []
         self.checks = []
         self.reboot_required = False
@@ -388,8 +394,17 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             return
         self.setup_all()
         self.report_checks()
-        if self.region and not self.reboot_required:
-            threading.Thread(target=self.setup_region, daemon=True, name='lora_hat_region').start()
+        if (self.region or self.bot) and not self.reboot_required:
+            threading.Thread(target=self.background_setup, daemon=True, name='lora_hat_setup').start()
+        elif self.bot:
+            self.msg(WARN, "MeshtasticBot wird nicht angelegt: erst den Raspberry Pi neu starten.")
+
+    def background_setup(self):
+        """ nach dem Laden: Region setzen, danach ggf. den MeshtasticBot anlegen """
+        if self.region:
+            self.setup_region()
+        if self.bot:
+            self.auto_create_bot()
 
     def setup_all(self):
         if self.setup_boot and self.check_raspberry_pi()['level'] == OK:
@@ -452,6 +467,74 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         self.msg(OK, f"Region {region.upper()} gesetzt, der Knoten startet neu und sendet danach.")
 
     # ------------------------------------------------------------------
+    # MeshtasticBot
+    # ------------------------------------------------------------------
+
+    def dispatcher(self):
+        return self.getParentClass(r.LazyDispatcher)
+
+    def find_bot(self, d):
+        """ vorhandener MeshtasticBot: unter bot_type konfiguriert oder bereits geladen """
+        runner = d.get_runner(self.bot_type)
+        if runner is not None:
+            return runner
+        bots = d.get_runner_by_class('MeshtasticBot')
+        return bots[0] if bots else None
+
+    def bot_blockers(self) -> list:
+        """ Gruende, warum der MeshtasticBot (noch) nicht angelegt werden kann """
+        reasons = []
+        if self.reboot_required:
+            reasons.append("Neustart des Raspberry Pi erforderlich")
+        reasons += [f"Pruefung {c['name']}: {c['message']}" for c in self.checks
+                    if c['level'] == ERROR and c['name'] != 'Dienst']
+        if not self.api_reachable():
+            reasons.append(f"API localhost:{self.API_PORT} nicht erreichbar (laeuft meshtasticd?)")
+        return reasons
+
+    def create_meshtastic_bot(self) -> dict:
+        """ MeshtasticBot(host="localhost") beim Dispatcher anlegen, vorhandene werden wiederverwendet """
+        d = self.dispatcher()
+        if d is None:
+            return self.fail("Kein Dispatcher gefunden, der Runner ist (noch) nicht geladen.")
+        existing = self.find_bot(d)
+        if existing is not None:
+            self.msg(OK, f"MeshtasticBot ist schon vorhanden (type {existing.type}).")
+            return self.success(f"MeshtasticBot vorhanden: {existing.type}", bot_type=existing.type)
+        blockers = self.bot_blockers()
+        if blockers:
+            self.msg(WARN, "MeshtasticBot nicht angelegt: " + "; ".join(blockers))
+            return self.fail("Nicht bereit: " + "; ".join(blockers))
+        from nxrunner.devices.meshtastic import MeshtasticBot
+        bot = MeshtasticBot(host='localhost', **self.bot_args)
+        bot.type = self.bot_type
+        d.add_runner(bot)
+        self.msg(OK, f"MeshtasticBot als type {self.bot_type} angelegt, verbunden mit meshtasticd (localhost).")
+        return self.success(f"MeshtasticBot angelegt: {self.bot_type}", bot_type=self.bot_type, ui_reload=True)
+
+    def auto_create_bot(self, timeout: int = 120):
+        """ beim Laden: auf API und Dispatcher warten, dann den MeshtasticBot anlegen """
+        if not self.wait_for_api(timeout):
+            self.msg(WARN, f"MeshtasticBot nicht angelegt: API localhost:{self.API_PORT} nach {timeout} s "
+                           f"nicht erreichbar. Spaeter mit op=create_bot anlegen.")
+            return
+        end = time.time() + 30
+        while self.dispatcher() is None and time.time() < end:
+            time.sleep(1)
+        try:
+            self.create_meshtastic_bot()
+        except Exception as e:
+            self.msg(ERROR, f"MeshtasticBot konnte nicht angelegt werden: {e}")
+
+    def bot_link(self) -> str:
+        d = self.dispatcher()
+        bot = self.find_bot(d) if d is not None else None
+        if bot is None:
+            return ''
+        return w.a(f"MeshtasticBot ({bot.type})", f"?type={bot.type}&{bot.type}=index",
+                   hint="Seite des MeshtasticBot: Nachrichten, Jobs, Bilder")
+
+    # ------------------------------------------------------------------
     # Operationen
     # ------------------------------------------------------------------
 
@@ -505,6 +588,14 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         except Exception as e:
             return self.fail(f"API nicht erreichbar: {e}")
 
+    @op("MeshtasticBot(host=localhost) als Runner bot_type anlegen, wenn der HAT eingerichtet ist",
+        result={'success': 'bool', 'message': 'str', 'bot_type': 'str'})
+    def create_bot(self):
+        try:
+            return self.create_meshtastic_bot()
+        except Exception as e:
+            return self.fail(f"MeshtasticBot konnte nicht angelegt werden: {e}")
+
     @op("Letzte Log-Zeilen von meshtasticd (journalctl)", result={'success': 'bool', 'message': 'str', 'log': 'str'})
     def journal(self, lines: int = 50):
         code, out = self.run_cmd(['journalctl', '-u', self.SERVICE, '-n', str(int(lines)), '--no-pager'], root=True)
@@ -530,12 +621,15 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
                                  hint="meshtasticd neu starten")),
             self.action_btn(dict(type=self.type, op='node_info', title="Knoten-Info",
                                  hint="Knoten-ID, Name und Region ueber die API abfragen")),
+            self.action_btn(dict(type=self.type, op='create_bot', title="MeshtasticBot anlegen",
+                                 hint="MeshtasticBot (host=localhost) als Runner anlegen, wenn der HAT bereit ist")),
         ]))
         p.form_input('region', "Region", id='region', value=self.region or 'EU_868')
         p(self.action_btn_parametric("Region setzen", dict(type=self.type, op='set_region', region='#region'),
                                      hint="LoRa-Region am Knoten setzen (z.B. EU_868)"))
-        p.ul([w.a("Meldungen", self.link(self.part_messages), hint="Erklaerende Meldungen der Einrichtung"),
-              w.a("Konfiguration", self.link(self.part_config), hint="Erzeugte meshtasticd-Konfiguration")])
+        links = [w.a("Meldungen", self.link(self.part_messages), hint="Erklaerende Meldungen der Einrichtung"),
+                 w.a("Konfiguration", self.link(self.part_config), hint="Erzeugte meshtasticd-Konfiguration")]
+        p.ul(links + [x for x in [self.bot_link()] if x])
 
     def part_messages(self, p: b.Page, params={}):
         p.h2("Meldungen")

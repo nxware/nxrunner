@@ -54,3 +54,42 @@ def test_page_and_signatures(tmp_path):
     html = str(p)
     assert 'Einrichten' in html and 'title=' in html
     assert hat.execute({'op': 'check'})['checks']
+
+
+class FakeDispatcher:
+    def __init__(self, runners=None):
+        self.runners = dict(runners or {})
+
+    def get_runner(self, type):
+        return self.runners.get(type)
+
+    def get_runner_by_class(self, cls_name):
+        return [x for x in self.runners.values() if x.__class__.__name__ == cls_name]
+
+    def add_runner(self, runner):
+        self.runners[runner.type] = runner
+
+
+def test_create_bot(tmp_path, monkeypatch):
+    import sys
+    import types
+    hat = make_hat(tmp_path, bot_type='mesh', bot_args={'duty_pause': 5})
+    d = FakeDispatcher()
+    monkeypatch.setattr(hat, 'dispatcher', lambda: d)
+    monkeypatch.setattr(hat, 'api_reachable', lambda timeout=1.0: False)
+    assert not hat.create_bot()['success']  # API nicht erreichbar
+    assert d.runners == {}
+
+    class MeshtasticBot:
+        def __init__(self, host=None, **kwargs):
+            self.type, self.host, self.kwargs = 'mb', host, kwargs
+    monkeypatch.setitem(sys.modules, 'nxrunner.devices.meshtastic',
+                        types.SimpleNamespace(MeshtasticBot=MeshtasticBot))
+    monkeypatch.setattr(hat, 'api_reachable', lambda timeout=1.0: True)
+    res = hat.create_bot()
+    assert res['success'] and res['bot_type'] == 'mesh'
+    bot = d.runners['mesh']
+    assert bot.host == 'localhost' and bot.kwargs == {'duty_pause': 5}
+    assert hat.create_bot()['bot_type'] == 'mesh'  # vorhanden, nicht doppelt
+    assert len(d.runners) == 1
+    assert 'type=mesh' in hat.bot_link()

@@ -496,29 +496,32 @@ class MeshImageTestCase(unittest.TestCase):
         self.assertEqual(2, self.a.sent_images[res['id']]['resent'])
         self.assertEqual({'^all'}, set(self.ia.dests))     # auch die Nachsendung geht an alle
 
-    def test_airtime_budget_limits_image(self):
-        self.a.airtime.configure('EU_868', 'LONG_FAST')
-        self.a.airtime.update(9.0)                       # nur noch ca. 0 % frei (90 % Sicherheitsgrenze)
+    def test_duty_cycle_pause_and_retry(self):
+        # die Firmware meldet DUTY_CYCLE_LIMIT: Bot pausiert und sendet die abgelehnten Pakete danach erneut
+        self.a.duty_pause = 0.4
+        self.ia.drop = True
         res = self.a.send_image(make_photo(), dest='^all')
-        self.assertFalse(res['success'])
-        self.assertIn('Sendezeit-Budget', res['message'])
-        self.assertEqual([], self.ia.sent)
-        self.a.airtime.update(6.0)                       # ca. 108 s frei: Qualitaet wird gesenkt
-        res = self.a.send_image(make_photo(), dest='^all', quality=60)
-        self.assertTrue(res['success'], res)
-        self.assertLess(res['quality'], 60)
-        self.assertLessEqual(res['airtime'], 108)
+        count = res['fragments']
+        self.assertTrue(wait_for(lambda: self.a.sent_images[res['id']]['sent'] == count))
+        for n in (1, 2):
+            self.a.onReceive({'from': 1, 'decoded': {'portnum': 'ROUTING_APP', 'requestId': 1000 + n,
+                              'routing': {'errorReason': 'DUTY_CYCLE_LIMIT'}}}, self.ia)
+        self.assertGreater(self.a.duty_wait(), 0)
+        self.assertIn('erneut gesendet', self.a.packet_log[0]['notes'][0])
+        time.sleep(0.2)
+        self.assertEqual(count, len(self.ia.sent))          # waehrend der Pause nichts senden
+        self.assertTrue(wait_for(lambda: len(self.ia.sent) == count + 2))
+        self.assertEqual(self.ia.sent[:2], self.ia.sent[count:])
+        self.assertEqual(2, self.a.duty_errors)
+        self.assertEqual({'DUTY_CYCLE_LIMIT': 2}, self.a.sent_images[res['id']]['rejected'])
 
-    def test_own_telemetry_and_duty_limit(self):
-        self.a.airtime.configure('EU_868', 'LONG_FAST')
+    def test_own_telemetry(self):
         self.ia.myInfo = types.SimpleNamespace(my_node_num=1)
         self.a.onReceive({'from': 1, 'fromId': '!00000001', 'decoded': {'portnum': 'TELEMETRY_APP',
                           'telemetry': {'localStats': {'airUtilTx': 4.5, 'channelUtilization': 2.0}}}}, self.ia)
-        self.assertEqual(4.5, self.a.airtime.air_util_tx)
-        self.a.onReceive({'from': 1, 'decoded': {'portnum': 'ROUTING_APP', 'requestId': 7,
-                          'routing': {'errorReason': 'DUTY_CYCLE_LIMIT'}}}, self.ia)
-        self.assertEqual(0, self.a.airtime.left())
-        self.assertIn('Sendezeit-Budget', self.a.send_image(make_photo(), dest='^all')['message'])
+        self.a.onReceive({'from': 2, 'decoded': {'portnum': 'TELEMETRY_APP',
+                          'telemetry': {'localStats': {'airUtilTx': 9.9}}}}, self.ia)   # fremder Knoten
+        self.assertEqual(4.5, self.a.radio_stats['localStats']['airUtilTx'])
 
     def test_radio_page(self):
         from nwebclient import base
