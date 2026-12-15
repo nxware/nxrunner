@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 
+from nwebclient import base
 from nwebclient import runner as r
 from nwebclient.runner import LazyDispatcher
 
@@ -288,6 +289,27 @@ class MeshJobTestCase(unittest.TestCase):
         self.assertEqual([('tick', 60.0)], [(i['text'], i['interval']) for i in loaded.periodic_items])
         loaded._periodic_stop.set()
 
+    def test_stop_periodic(self):
+        self.assertTrue(self.a.execute(dict(type='mb', op='stop_periodic'))['success'])
+        item = self.add_periodic(interval=60, text='tick')
+        item['next'] = 0
+        self.assertFalse(wait_for(lambda: item['count'] >= 1, timeout=1.5))
+        self.assertEqual([], self.ia.texts)
+        p = base.Page()
+        self.a.part_ops(p)
+        self.assertIn('angehalten', str(p))
+        self.assertIn('fortsetzen', str(p))
+        self.assertTrue(self.a.execute(dict(type='mb', op='resume_periodic'))['success'])
+        self.assertTrue(wait_for(lambda: item['count'] >= 1, timeout=3))
+        self.assertTrue(self.a.chat_send('manuell')['success'])     # manuelles Senden immer erlaubt
+
+    def test_deactivate_automations(self):
+        item = self.add_periodic(interval=3600, text='x')
+        res = self.a.execute(dict(type='mb', op='deactivate_automations'))
+        self.assertTrue(res['success'], res)
+        self.assertFalse(item['active'])
+        self.assertEqual(0, self.a.ops_status()['automations'])
+
     def test_automations_page(self):
         from nwebclient import base
         self.add_periodic(interval=3600, mode='job', job_type='rec', job_op='status', job_key='message')
@@ -427,6 +449,34 @@ class MeshImageTestCase(unittest.TestCase):
         self.assertEqual(2, self.image_entry()['rounds'])
         self.assertEqual(2, self.a.sent_images[res['id']]['resent'])
         self.assertEqual(1, self.b.contiguous_parts(self.image_entry()))
+
+    def test_best_variant_after_giving_up(self):
+        self.b.image_resend_timeout = 0.2
+        self.a.image_max_rounds = self.b.image_max_rounds = 1
+        self.lossy(lambda idx, n: idx in (5, 6))  # Pakete 5 und 6 kommen nie an, die spaeteren schon
+        self.a.send_image(make_photo(), dest=2)
+        self.assertTrue(wait_for(lambda: self.image_entry() is not None
+                                 and self.image_entry()['state'] == 'given_up' and 'variants' in self.image_entry()))
+        e = self.image_entry()
+        self.assertEqual(2, e['missing'])
+        keys = [v[0] for v in e['variants']]
+        self.assertEqual('combined', keys[0])                           # beste Variante zuerst
+        self.assertIn('zeros', keys)
+        page = base.Page()
+        self.b.part_received_image(page, e, self.b.image_data(e))
+        html = str(page)
+        self.assertIn('Scans bis zur Lücke', html)
+        self.assertIn('Andere Varianten', html)
+
+    def test_cancel_running_transfer(self):
+        self.a.fragment_delay = 0.1
+        res = self.a.send_image(make_photo(), dest=2)
+        entry = self.a.sent_images[res['id']]
+        self.assertTrue(wait_for(lambda: entry['sent'] >= 2))
+        self.assertTrue(self.a.execute(dict(type='mb', op='cancel_transfers'))['success'])
+        self.assertTrue(wait_for(lambda: 'abgebrochen' in (entry.get('error') or '')))
+        self.assertLess(entry['sent'], res['fragments'])
+        self.assertTrue(wait_for(lambda: self.a.ops_status()['transfers'] == 0))
 
     def test_port_name_and_foreign_payload(self):
         # die Python-Bibliothek liefert bekannte Ports als Namen

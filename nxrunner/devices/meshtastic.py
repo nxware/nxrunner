@@ -33,6 +33,10 @@ from nxrunner.devices.meshtastic_airtime import LoraAirtime, DEFAULT_PRESET
 from nxrunner.devices.meshtastic_ui import MeshtasticRadioPages
 from nxrunner.devices.meshtastic_settings import MeshtasticSettingsPages
 from nxrunner.devices.meshtastic_chat import MeshtasticChatPages
+from nxrunner.devices.meshtastic_image import partial_variants
+from nxrunner.devices.meshtastic_ops import MeshtasticOpsPages
+from nxrunner.devices.meshtastic_remote import MeshtasticRemotePages
+from nxrunner.devices.meshtastic_node import MeshtasticNodePages
 
 MDNS_SERVICE = '_meshtastic._tcp.local.'
 MAX_MESSAGES = 25
@@ -165,7 +169,8 @@ def preview_jpeg(data: bytes):
         ImageFile.LOAD_TRUNCATED_IMAGES = old
 
 
-class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticChatPages, r.BaseJobExecutor):
+class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticChatPages, MeshtasticOpsPages,
+                    MeshtasticRemotePages, MeshtasticNodePages, r.BaseJobExecutor):
     """
     Verbindet sich per Serial, TCP oder BLE mit einem Meshtastic-Knoten, sendet Textnachrichten und meldet
     empfangene Pakete als Event. Fuehrt verschluesselte Jobs anderer MeshtasticBots aus (Port 256).
@@ -302,6 +307,8 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
 
     def _periodic_loop(self):
         while not self._periodic_stop.wait(1):
+            if self.periodic_paused:
+                continue  # Ops: periodisches Senden angehalten
             now = time.time()
             with self._lock:
                 due = [item for item in self.periodic_items if item.get('active', True) and item['next'] <= now]
@@ -762,9 +769,21 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
         """
         track = progress if track is None else track
         delay = self.fragment_delay if delay is None else float(delay)
+        generation = self.transfer_begin()
+        try:
+            self._send_fragment_list(frags, dest, port, progress, track, label, delay, generation)
+        finally:
+            self.transfer_end()
+
+    def _send_fragment_list(self, frags, dest, port, progress, track, label, delay, generation):
         for i, frag in enumerate(frags):
             if i > 0 and delay > 0:
                 time.sleep(delay)
+            if self.transfer_cancelled(generation):
+                self.info(f"{label}: abgebrochen nach {i}/{len(frags)} Paketen (Ops)")
+                if progress is not None:
+                    progress['error'] = f"abgebrochen nach {i}/{len(frags)} Paketen"
+                return
             try:
                 self.wait_for_duty()
                 sent = self.iface.sendData(frag, destinationId=dest, portNum=port)
@@ -855,8 +874,11 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
             complete = not entry['done'] and len(entry['parts']) == count
             if complete:
                 entry['done'] = True
+            finished = not complete and entry['state'] is not None
         if complete:
             self.emit_event('on_image', src=entry['src'], id=img_id, bytes=len(self.image_data(entry)))
+        elif finished:
+            self.finish_partial_image(entry)  # spaetes Paket nach Abschluss: aufgefuelltes Bild erneuern
         else:
             self._start_image_watch()
 
@@ -893,10 +915,13 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
                 return
             if usable >= self.image_min_complete:
                 entry['state'] = 'accepted'
-                return
-            if entry['rounds'] >= self.image_max_rounds:
+            elif entry['rounds'] >= self.image_max_rounds:
                 entry['state'] = 'given_up'
-                return
+            finished = entry['state'] is not None
+        if finished:
+            self.finish_partial_image(entry)
+            return
+        with self._lock:
             ranges = to_ranges(i for i in range(count) if i not in parts)[:MAX_RESEND_RANGES]
             entry['rounds'] += 1
             entry['requested'] += sum(n for _, n in ranges)
@@ -952,6 +977,21 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
     def image_data(cls, entry) -> bytes:
         """ zusammenhaengender Anfang der empfangenen Pakete (nur der ist fuer progressive JPEG nutzbar) """
         return b''.join(entry['parts'][i] for i in range(cls.contiguous_parts(entry)))
+
+    def finish_partial_image(self, entry):
+        """
+        Abgeschlossenes, unvollstaendiges Bild (ausreichend oder aufgegeben): aus den empfangenen Paketen die
+        Varianten der Strategien in meshtastic_image erzeugen; angezeigt wird die erste (beste) dekodierbare.
+        """
+        with self._lock:
+            parts, count = dict(entry['parts']), entry['count']
+        variants = partial_variants(parts, count, IMAGE_DATA)
+        with self._lock:
+            entry['variants'] = variants
+            entry['missing'] = count - len(parts)
+        if variants:
+            self.info(f"Bild {entry['id']} von {entry['src']}: {entry['missing']} Pakete fehlen, "
+                      f"angezeigt: {variants[0][1]}")
 
     def receive_fragment(self, packet, log_entry=None):
         """
@@ -1009,6 +1049,8 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
         try:
             if is_reply:
                 result = self.execute(dict(job, src=from_id))
+            elif job.get('type') == self.type and job.get('op') == 'image_request':
+                result = self.execute(dict(job, src=from_id or sender))  # Antwort (Bild/Text) an den Anfrager
             else:
                 result = self.getRoot().execute(job)
         except Exception as e:
@@ -1218,6 +1260,7 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
               ("Devices", self.link(self.part_devices), "Verfügbare Meshtastic-Geräte"),
               ("GPIO", self.link(self.part_gpios), "Remote Hardware"),
               ("Einstellungen", self.link(self.part_settings), "Sendeleistung, Preset, Name, Bild-Nachforderungen"),
+              ("Ops", self.link(self.part_ops), "Periodisches Senden anhalten, Übertragungen abbrechen"),
               active=active)
 
     def part_status(self, p: base.Page):
@@ -1361,6 +1404,24 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
         }
     """
 
+    def part_received_image(self, p: base.Page, e: dict, data: bytes):
+        """ empfangenes Bild: vollstaendig, nach Abschluss die beste Variante (weitere eingeklappt) oder Vorschau """
+        if e['done']:
+            p(self.img_tag(data))
+        elif e.get('variants'):
+            key, title, hint, jpeg = e['variants'][0]
+            p.div(f"{e.get('missing', 0)} Pakete fehlen – angezeigt: " + w.tag('span', title, title=hint))
+            p(self.img_tag(jpeg))
+            if len(e['variants']) > 1:
+                others = ''.join(w.tag('figure', self.img_tag(j, style='max-width: 200px;') +
+                                       w.tag('figcaption', t, title=h), style='display: inline-block;')
+                                 for _, t, h, j in e['variants'][1:])
+                p(w.tag('details', w.tag('summary', "Andere Varianten") + others))
+        elif data:
+            preview = preview_jpeg(data)
+            if preview:
+                p(self.img_tag(preview))
+
     @staticmethod
     def img_tag(jpeg: bytes, **attrs) -> str:
         style = attrs.pop('style', 'max-width: 100%;')
@@ -1408,9 +1469,7 @@ class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticCha
                 if e['rounds']:
                     state += f" – {e['rounds']}× nachgefordert ({e['requested']} Pakete)"
                 p.div(f"{e['time'].strftime('%d.%m. %H:%M:%S')} von {w.s(e['src'])} {state}")
-                shown = data if e['done'] else (preview_jpeg(data) if data else None)
-                if shown:
-                    p(self.img_tag(shown))
+                self.part_received_image(p, e, data)
         with p.section(h="Gesendete Bilder"):
             with self._lock:
                 sent = list(self.sent_images.items())[::-1]

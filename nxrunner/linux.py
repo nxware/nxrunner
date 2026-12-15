@@ -2059,20 +2059,36 @@ class Webcam(BaseJobExecutor):
         self.photo()
         return self.success()
 
-    def photo(self, filename='frame.jpg'):
+    def capture_jpeg(self, width=640, height=480) -> bytes:
+        """ ein Bild im Format MJPG aufnehmen, die Bytes sind eine JPEG """
         from linuxpy.video import device as d
         capture = d.VideoCapture(self.device)
-        capture.set_format(640, 480, "MJPG")
-        frame = next(iter(self.device))
+        capture.set_format(width, height, "MJPG")
+        with capture:
+            frame = next(iter(capture))
+        return bytes(frame)
+
+    def photo(self, filename='frame.jpg'):
         with open(filename, "wb") as f:
-            f.write(bytes(frame))
+            f.write(self.capture_jpeg())
+
+    @r.op("Bild der Webcam als JPEG (Base64 in image), Bildquelle fuer die Bildanforderung des MeshtasticBot",
+          result={'success': 'bool', 'message': 'str', 'image': 'str', 'mime': 'str'})
+    def snapshot(self, width: int = 640, height: int = 480):
+        import base64
+        try:
+            jpeg = self.capture_jpeg(int(width), int(height))
+        except Exception as e:
+            return self.fail(f"Webcam: {e}")
+        return self.success(image=base64.b64encode(jpeg).decode('ascii'), mime='image/jpeg')
 
     def page_photo(self, params={}):
         return 'TODO'
 
     def part_index(self, p: base.Page, params={}):
         p(self.action_btn(dict(title="Open", type=self.type, op='open')))
-        p(self.action_btn(dict(title="Photo", type=self.type, op='photo')))
+        p(self.action_btn(dict(title="Photo", type=self.type, op='photo'), hint="Foto als frame.jpg speichern"))
+        p(self.action_btn(dict(title="Snapshot", type=self.type, op='snapshot'), hint="Bild als Base64 zurueckliefern"))
         p.pre(str(self.device.info))
         # cam.info.formats
         #>> > cam.info.formats

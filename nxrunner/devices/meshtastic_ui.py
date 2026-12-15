@@ -117,8 +117,7 @@ class MeshtasticRadioPages:
             return []
         return sorted(nodes, key=lambda n: n.get('lastHeard') or 0, reverse=True)
 
-    @staticmethod
-    def node_row(node, my_num) -> list:
+    def node_row(self, node, my_num) -> list:
         user = node.get('user') or {}
         metrics = node.get('deviceMetrics') or {}
         pos = node.get('position') or {}
@@ -131,7 +130,9 @@ class MeshtasticRadioPages:
             state = w.badge("still", kind='default', hint="Länger als 2 Stunden nicht gehört")
         position = f"{pos['latitude']:.5f}, {pos['longitude']:.5f}" if 'latitude' in pos and 'longitude' in pos else ''
         battery = metrics.get('batteryLevel')
-        return [state, w.s(f"{user.get('longName', '?')} ({user.get('shortName', '')})"), w.s(user.get('id', '')),
+        name = f"{user.get('longName', '?')} ({user.get('shortName', '')})"
+        node_id = user.get('id') or (f"!{node['num']:08x}" if isinstance(node.get('num'), int) else '')
+        return [state, self.node_link(node_id, name) if node_id else w.s(name), w.s(user.get('id', '')),
                 w.s(user.get('hwModel', '')), w.s(user.get('role', '')), ago(heard),
                 '' if node.get('snr') is None else node['snr'], '' if node.get('hopsAway') is None else node['hopsAway'],
                 '' if battery is None else ('USB' if battery > 100 else f"{battery} %"), position,

@@ -47,11 +47,12 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | Jobs | Job an einen Knoten senden, gesendete Jobs mit Ergebnissen, empfangene Jobs |
 | Bilder | Bild hochladen und senden, empfangene Bilder mit Vorschau während der Übertragung |
 | Automations | Periodic: Textnachrichten in festem Intervall senden, Inhalt fester Text oder Feld eines Jobs |
-| Nodes | alle Knoten aus der Node-DB des Geräts, zuletzt gehörte zuerst: Name, ID, Hardware, Rolle, zuletzt gehört, SNR, Hops, Batterie, Position, MQTT; in den letzten 2 h gehörte als „erreichbar“ markiert |
+| Nodes | alle Knoten aus der Node-DB des Geräts, zuletzt gehörte zuerst: Name, ID, Hardware, Rolle, zuletzt gehört, SNR, Hops, Batterie, Position, MQTT; in den letzten 2 h gehörte als „erreichbar“ markiert; Name öffnet die Detailseite: Daten des Knotens, seine Pakete aus dem Paket-Log, Buttons „Runner-Namen anfordern“ und „Bild anfordern“, gesendete Anfragen mit Antworten (Runner, Bildquellen) |
 | Funkstatus | Sendezeit (Preset, Region, Telemetrie `airUtilTx`, Duty-Cycle-Pause, Sendezeit je Paketgröße), alle Felder der LoRa-Konfiguration, Kanäle (ohne Schlüssel), letzte Telemetrie des eigenen Knotens |
 | Devices | verbundenes Gerät mit Trennen-Button; Meshtastic-Geräte an seriellen Ports, per mDNS im Netz und per Bluetooth LE |
 | GPIO | Remote Hardware (in Arbeit) |
 | Einstellungen | LoRa: Sendeleistung, Modem-Preset, Hop-Limit, Region (`op=set_lora`, Knoten startet neu); Name (`op=set_owner`); Bilder und Pakete: Nachforderungen je Bild (`image_max_rounds`), Wartezeit bis Nachforderung, Mindestanteil, JPEG-Qualität, max. Pakete je Bild, Pause zwischen Paketen (`op=set_bot_settings`, gilt bis zum Neustart des Runners); Erkenntnisse aus den Funktests |
+| Ops | Periodisches Senden der Automations anhalten/fortsetzen (`op=stop_periodic`, `op=resume_periodic`, gilt bis zum Neustart; alles andere sendet weiter), alle Automations dauerhaft deaktivieren (`op=deactivate_automations`), laufende Bild-/Job-Übertragungen und wartende Wiederholungen abbrechen (`op=cancel_transfers`); Status: aktive Automations, laufende Übertragungen, wartende Wiederholungen; Bild und Runner-Namen bei einem Knoten anfordern |
 
 Die Paketzahl bei gesendeten Bildern und Jobs (z.B. `84/84 Pakete`) zählt nur die an das Funkmodul übergebenen Pakete. Lehnt das Funkmodul ein Paket ab (Routing-Fehler wie `DUTY_CYCLE_LIMIT`), wird das über die Paket-ID zugeordnet: Bilder und Jobs zeigen dann „n vom Funkmodul abgelehnt“ mit den Gründen, das Paket-Log nennt Nachricht und Paketnummer.
 
@@ -247,6 +248,23 @@ Der Sender beantwortet je Bild und Anfrager höchstens `image_max_rounds` Nachfo
 er das Bild noch im Speicher hat (die letzten 10). Bei `dest: "^all"` fordert jeder Empfänger für sich nach.
 Gehen **alle** Pakete eines Bildes verloren, weiß der Empfänger nichts davon und kann nichts nachfordern.
 
+### Anzeige unvollständiger Bilder
+
+Ist ein Bild *ausreichend* oder *unvollständig* abgeschlossen, setzt der Empfänger aus den erhaltenen Paketen
+mehrere Varianten zusammen (`nxrunner/devices/meshtastic_image.py`) und zeigt die erste dekodierbare in dieser
+Reihenfolge an; die übrigen stehen eingeklappt unter „Andere Varianten“:
+
+| Strategie | Vorgehen |
+|---|---|
+| Scans bis zur Lücke | unbeschädigte Scans der progressive JPEG vollständig, beschädigte bis zur ersten Lücke (der Decoder ergänzt den Rest mit Nullen); Verfeinerungs-Scans nur, wenn ihre Grundlage vorhanden ist |
+| Scans übersprungen | Scans mit Lücken ganz weggelassen: eher unscharf als gestört |
+| nur Anfang | lückenloser Anfang bis zum ersten fehlenden Paket |
+| mit 0 aufgefüllt | fehlende Pakete durch Nullbytes ersetzt; einzige Möglichkeit, wenn Tabellen vor dem ersten Scan fehlen, sonst Blöcke und Farbstörungen |
+
+Die Reihenfolge stammt aus einem Vergleich mit dem Original (48 Fälle mit 1–10 fehlenden Paketen, 6 Testbilder,
+PSNR): „Scans bis zur Lücke“ war 40-mal die beste und sonst fast gleichauf. Fehlt Paket 0 (Header), gibt es
+nichts anzuzeigen. Spät eintreffende Pakete erneuern die Varianten.
+
 ### Größen und Dauer
 
 Gemessen bei 600 × 450 px und Qualität 30:
@@ -262,6 +280,24 @@ schneller geht es auf LongFast ohnehin nicht, weil jedes volle Paket ca. 2,5 s F
 
 Bilder werden **nicht verschlüsselt** (nur die Kanalverschlüsselung von Meshtastic greift), damit jedes
 Paket für sich verwertbar bleibt. Gesendete und empfangene Bilder liegen nur im Speicher (die letzten 10).
+
+## Bild anfordern
+
+Ein MeshtasticBot kann bei einem anderen ein Bild anfordern (`op=request_image dest [runner]`, Seite Ops oder
+Detailseite des Knotens). Die Anforderung läuft als verschlüsselter Job (`op=image_request`), beide Knoten
+brauchen also denselben Schlüssel. Der Empfänger nimmt das Bild mit einer **Bildquelle** auf, das ist ein
+geladener Runner mit der Operation `snapshot`, die `{image: Base64-JPEG}` liefert:
+
+| Runner | Quelle |
+|---|---|
+| `nxrunner.linux:Webcam` | V4L2-Webcam (MJPG) |
+| `nxbot.smarthome:TapoCam` | RTSP `stream1` der Tapo-Kamera |
+| `nxbot.rpi:RPiCam` | Raspberry-Pi-Kamera (picamera2, sonst `rpicam-still`/`libcamera-still`, sonst picamera) |
+
+Ohne `runner` liefert die erste geladene Bildquelle. Das Bild kommt als normale Bildübertragung zurück
+(Seite Bilder); gibt es keine Bildquelle, den Runner nicht oder schlägt die Aufnahme fehl, antwortet der
+Empfänger mit einer Textnachricht. `op=request_runner_names dest` fragt die geladenen Runner und Bildquellen
+eines Knotens ab (`op=runner_names`); die Antwort steht auf der Detailseite des Knotens und unter Jobs.
 
 ## Sicherheit
 
