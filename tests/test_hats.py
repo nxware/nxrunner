@@ -135,3 +135,98 @@ def test_install_meshtasticd_steps(tmp_path, monkeypatch):
     assert 'network:Meshtastic:beta/Debian_12/Release.key' in cmds[0][2]
     assert cmds[1] == ['apt-get', 'update']
     assert 'apt-get install -y meshtasticd' in cmds[2][2]
+
+
+class FakeEnum:
+    def __init__(self, *names):
+        self.names = list(names)
+
+    def Name(self, value):
+        return self.names[value]
+
+    def Value(self, name):
+        if name not in self.names:
+            raise ValueError(f"unbekannt: {name}")
+        return self.names.index(name)
+
+
+def fake_meshtastic(monkeypatch):
+    import sys
+    import types
+    lora = types.SimpleNamespace(RegionCode=FakeEnum('UNSET', 'US', 'EU_433', 'EU_868'),
+                                 ModemPreset=FakeEnum('LONG_FAST', 'LONG_SLOW', 'VERY_LONG_SLOW', 'MEDIUM_SLOW'))
+    config_pb2 = types.SimpleNamespace(Config=types.SimpleNamespace(LoRaConfig=lora))
+    protobuf = types.SimpleNamespace(config_pb2=config_pb2)
+    monkeypatch.setitem(sys.modules, 'meshtastic', types.SimpleNamespace(protobuf=protobuf))
+    monkeypatch.setitem(sys.modules, 'meshtastic.protobuf', protobuf)
+
+
+class FakeNode:
+    def __init__(self, **lora):
+        import types
+        values = dict(region=0, modem_preset=0, tx_power=0, hop_limit=3, use_preset=True)
+        values.update(lora)
+        self.localConfig = types.SimpleNamespace(lora=types.SimpleNamespace(**values))
+        self.written = []
+        self.owner = None
+
+    def writeConfig(self, name):
+        self.written.append(name)
+
+    def setOwner(self, long_name=None, short_name=None):
+        self.owner = (long_name, short_name)
+
+
+class FakeIface:
+    def __init__(self, **lora):
+        self.localNode = FakeNode(**lora)
+
+    def getMyUser(self):
+        return {'id': '!eb062aa3', 'longName': 'Meshtastic 2aa3', 'shortName': '2aa3'}
+
+
+def test_lora_changes(tmp_path, monkeypatch):
+    fake_meshtastic(monkeypatch)
+    hat = make_hat(tmp_path)
+    assert hat.lora_changes(tx_power='10', modem_preset='long_fast', hop_limit='', region='EU_868') == \
+        {'tx_power': 10, 'modem_preset': 0, 'region': 3}
+    assert hat.lora_changes() == {}
+    for bad in (dict(tx_power='40'), dict(hop_limit='9'), dict(modem_preset='TURBO_X')):
+        try:
+            hat.lora_changes(**bad)
+            assert False, bad
+        except ValueError:
+            pass
+
+
+def test_lora_defaults_only_on_default_values(tmp_path, monkeypatch):
+    fake_meshtastic(monkeypatch)
+    hat = make_hat(tmp_path, region='EU_868')
+    iface = FakeIface()
+    hat.apply_lora_defaults(iface)
+    assert iface.localNode.localConfig.lora.tx_power == 10
+    assert iface.localNode.localConfig.lora.region == 3
+    assert iface.localNode.written == ['lora']
+    iface = FakeIface(tx_power=17)  # vom Nutzer gesetzt -> bleibt
+    iface.localNode.localConfig.lora.region = 1
+    hat.apply_lora_defaults(iface)
+    assert iface.localNode.localConfig.lora.tx_power == 17 and iface.localNode.written == []
+
+
+def test_settings_page_and_ops(tmp_path, monkeypatch):
+    fake_meshtastic(monkeypatch)
+    hat = make_hat(tmp_path)
+    iface = FakeIface(tx_power=10, region=3)
+    monkeypatch.setattr(hat, 'with_iface', lambda fn: fn(iface))
+    p = b.Page()
+    hat.part_settings(p)
+    html = str(p)
+    assert 'page_nav' in html and 'Einstellungen' in html and 'hat_tx_power' in html
+    assert '!eb062aa3' in html and 'MAX_RETRANSMIT' in html
+    assert hat.set_lora(tx_power='12')['success']
+    assert iface.localNode.localConfig.lora.tx_power == 12
+    assert not hat.set_lora()['success']
+    assert hat.set_owner('rpiz HAT', 'HAT')['success'] and iface.localNode.owner == ('rpiz HAT', 'HAT')
+    assert not hat.set_owner('x', 'zulang')['success']
+    info = hat.node_info()
+    assert info['region'] == 'EU_868' and info['tx_power'] == 12

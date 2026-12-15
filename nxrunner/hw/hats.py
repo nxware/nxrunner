@@ -20,6 +20,8 @@ from nwebclient import base as b
 from nwebclient import web as w
 from nwebclient.runner import op
 
+from nxrunner.devices import meshtastic_settings as ms
+
 OK = 'ok'
 WARN = 'warn'
 ERROR = 'error'
@@ -53,12 +55,15 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         - /etc/meshtasticd/config.d/waveshare-lorawan-hat.yaml mit den Pins des HATs (und GNSS)
         - Dienst meshtasticd aktivieren und bei geaenderter Konfiguration neu starten
         - Region setzen (Arg region, z.B. EU_868), solange am Knoten keine gesetzt ist
+        - Sendeleistung tx_power (Standard 10 dBm) setzen, solange der Knoten auf Maximum (0) steht
         - einen MeshtasticBot(host="localhost") anlegen, sobald alles bereit ist (bot=False schaltet das ab)
 
       op=check                       alle Pruefungen ausfuehren
       op=setup                       Konfiguration (erneut) einrichten
       op=restart                     meshtasticd neu starten
       op=set_region region           LoRa-Region setzen (EU_868, US, ...)
+      op=set_lora [tx_power] [modem_preset] [hop_limit] [region]   LoRa-Einstellungen setzen
+      op=set_owner long_name short_name   Namen des Knotens setzen
       op=node_info                   Knoten-ID, Name und Region ueber die API (localhost:4403)
       op=journal [lines]             letzte Log-Zeilen von meshtasticd
       op=create_bot                  MeshtasticBot(host="localhost") als Runner bot_type (mb) anlegen
@@ -91,6 +96,26 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
     APT_LIST = '/etc/apt/sources.list.d/network:Meshtastic:{channel}.list'
     APT_KEY = '/etc/apt/trusted.gpg.d/network_Meshtastic_{channel}.gpg'
 
+    # Erkenntnisse aus den Tests mit rpiz (Pi Zero 2 W) und einem TLORA V2.1, Meshtastic LongFast EU_868
+    FINDINGS = [
+        "Mit 22 dBm (Standard 0 = Maximum) kamen nur kurze Pakete an (20/60 Byte), 120 Byte und NodeInfo nicht: "
+        "busyRx, dann err=5 (MAX_RETRANSMIT); der SNR sank mit der Paketlaenge (9,0 -> 5,75).",
+        "Mit 10 dBm kamen 120 Byte sicher an (SNR 11,5). Deshalb setzt der Runner beim Laden tx_power=10, "
+        "solange der Knoten auf Maximum steht.",
+        "DIO3_TCXO_VOLTAGE: true brachte keine Besserung, die Pin-Konfiguration bleibt ohne TCXO.",
+        "Ein Knoten erscheint auf der Gegenseite erst nach seiner NodeInfo. meshtasticd sendet sie 30 s nach dem "
+        "Start, hoechstens alle 600 s (sonst 'Skip send NodeInfo'); Textnachrichten kommen auch ohne an.",
+        "Bilduebertragung TLORA -> HAT (9 Pakete a 227 Byte): nur 4/9 kamen an, die anderen verwarf meshtasticd "
+        "mit error=-7 (CRC) bei SNR 1,5-5,5 statt 9-12. Nachforderungen (kurz) kamen an; Verdacht: Frequenzdrift "
+        "des Senders bei hoher Sendeleistung, also auch dort die Sendeleistung senken.",
+        "Ohne Region (UNSET) sendet der Knoten nichts ('lora tx disabled: Region unset').",
+        "meshtasticd erlaubt nur eine TCP-Verbindung; eine neue trennt die alte. Der Runner nutzt daher die "
+        "Verbindung des MeshtasticBot.",
+    ]
+
+    MODEM_PRESETS = ms.MODEM_PRESETS
+    REGIONS = ms.REGIONS
+
     # Operation -> (Beschriftung, Tooltip) der Buttons in der Abhilfe-Spalte
     ACTIONS = {
         'install_meshtasticd': ("meshtasticd installieren",
@@ -109,7 +134,7 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
     def __init__(self, region: str = None, gps: bool = True, setup: bool = True, setup_boot: bool = True,
                  restart: bool = True, cs: int = 21, irq: int = 16, busy: int = 20, reset: int = 18,
                  ant_sw: int = 6, spidev: str = 'spidev0.0', gps_port: str = None, bot: bool = True,
-                 bot_type: str = 'mb', bot_args: dict = None, args=None):
+                 bot_type: str = 'mb', bot_args: dict = None, tx_power: int = 10, args=None):
         super().__init__('lora_hat')
         self.region = region
         self.gps = str(gps).lower() not in ('false', '0', 'no')
@@ -121,6 +146,7 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         self.spidev = spidev
         # GNSS-UART: Pi 5 /dev/ttyAMA0, aeltere Modelle /dev/ttyS0 (Meshtastic-Doku Raspberry Pi)
         self.gps_port = gps_port or ('/dev/ttyAMA0' if self.is_pi5() else '/dev/ttyS0')
+        self.tx_power = None if tx_power in (None, '', 'None') else int(tx_power)
         self.bot = str(bot).lower() not in ('false', '0', 'no')
         self.bot_type = bot_type
         self.bot_args = dict(bot_args or {})
@@ -441,15 +467,15 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             return
         self.setup_all()
         self.report_checks()
-        if (self.region or self.bot) and not self.reboot_required:
+        if (self.region or self.tx_power is not None or self.bot) and not self.reboot_required:
             threading.Thread(target=self.background_setup, daemon=True, name='lora_hat_setup').start()
         elif self.bot:
             self.msg(WARN, "MeshtasticBot wird nicht angelegt: erst den Raspberry Pi neu starten.")
 
     def background_setup(self):
         """ nach dem Laden: Region setzen, danach ggf. den MeshtasticBot anlegen """
-        if self.region:
-            self.setup_region()
+        if self.region or self.tx_power is not None:
+            self.setup_lora_defaults()
         if self.bot:
             self.auto_create_bot()
 
@@ -540,14 +566,31 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         import meshtastic.tcp_interface
         return meshtastic.tcp_interface.TCPInterface(hostname='localhost')
 
+    def with_iface(self, fn):
+        """
+        fn(iface) ausfuehren. meshtasticd erlaubt nur einen TCP-Client (ein neuer trennt den alten), deshalb wird
+        die Verbindung des MeshtasticBot genutzt, wenn es ihn gibt, sonst eine eigene, die danach geschlossen wird
+        """
+        d = self.dispatcher()
+        bot = self.find_bot(d) if d is not None else None
+        iface = getattr(bot, 'iface', None) if bot is not None else None
+        if iface is not None:
+            return fn(iface)
+        iface = self.connect()
+        try:
+            return fn(iface)
+        finally:
+            iface.close()
+
+    @staticmethod
+    def lora_pb():
+        return ms.lora_pb()
     @staticmethod
     def region_enum():
-        try:
-            from meshtastic.protobuf import config_pb2
-        except ImportError:
-            from meshtastic import config_pb2
-        return config_pb2.Config.LoRaConfig.RegionCode
-
+        return ms.region_enum()
+    @staticmethod
+    def preset_enum():
+        return ms.preset_enum()
     def wait_for_api(self, timeout: int = 60) -> bool:
         end = time.time() + timeout
         while time.time() < end:
@@ -556,32 +599,39 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             time.sleep(2)
         return False
 
-    def setup_region(self):
-        """ Region aus dem Arg region setzen, nur solange am Knoten UNSET steht (Senden ist sonst gesperrt) """
+    def setup_lora_defaults(self):
+        """ beim Laden: Region und Sendeleistung aus den Args setzen, solange der Knoten Standardwerte hat """
         if not self.wait_for_api():
-            self.msg(WARN, f"Region {self.region} nicht gesetzt: API localhost:{self.API_PORT} nicht erreichbar.")
+            self.msg(WARN, f"LoRa-Einstellungen nicht gesetzt: API localhost:{self.API_PORT} nicht erreichbar.")
             return
         try:
-            iface = self.connect()
-            try:
-                enum = self.region_enum()
-                current = enum.Name(iface.localNode.localConfig.lora.region)
-                if current == 'UNSET':
-                    self.write_region(iface, self.region)
-                else:
-                    self.msg(OK, f"Region ist bereits {current}.")
-            finally:
-                iface.close()
+            self.with_iface(self.apply_lora_defaults)
         except Exception as e:
-            self.msg(ERROR, f"Region konnte nicht gesetzt werden: {e}")
+            self.msg(ERROR, f"LoRa-Einstellungen konnten nicht gesetzt werden: {e}")
 
-    def write_region(self, iface, region: str):
-        enum = self.region_enum()
+    def apply_lora_defaults(self, iface):
         lora = iface.localNode.localConfig.lora
-        lora.region = enum.Value(region.upper())
-        iface.localNode.writeConfig('lora')
-        self.msg(OK, f"Region {region.upper()} gesetzt, der Knoten startet neu und sendet danach.")
+        changes = {}
+        if self.region and lora.region == 0:
+            changes['region'] = self.region_enum().Value(self.region.upper())
+        elif self.region:
+            self.msg(OK, f"Region ist bereits {self.region_enum().Name(lora.region)}.")
+        if self.tx_power is not None and lora.tx_power == 0:
+            changes['tx_power'] = self.tx_power
+            self.msg(OK, f"Sendeleistung steht auf Maximum (22 dBm), lange Pakete (NodeInfo, > 60 Byte) kamen damit "
+                         f"nicht an. Sie wird auf {self.tx_power} dBm gesetzt (Einstellungen).")
+        if changes:
+            self.write_lora(iface, changes)
 
+    def lora_changes(self, tx_power='', modem_preset='', hop_limit='', region='') -> dict:
+        return ms.lora_changes(tx_power, modem_preset, hop_limit, region)
+    def write_lora(self, iface, changes: dict):
+        ms.write_lora(iface.localNode, changes)
+        self.msg(OK, f"LoRa-Einstellungen gesetzt ({ms.describe_lora(changes)}), der Knoten startet neu.")
+    def describe_lora(self, values: dict) -> str:
+        return ms.describe_lora(values)
+    def read_settings(self, iface) -> dict:
+        return ms.read_settings(iface)
     # ------------------------------------------------------------------
     # MeshtasticBot
     # ------------------------------------------------------------------
@@ -678,29 +728,42 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
 
     @op("LoRa-Region setzen, z.B. EU_868, US, EU_433", result={'success': 'bool', 'message': 'str'})
     def set_region(self, region: str = 'EU_868'):
-        try:
-            iface = self.connect()
-            try:
-                self.write_region(iface, region)
-            finally:
-                iface.close()
-            return self.success(f"Region {region.upper()} gesetzt")
-        except Exception as e:
-            return self.fail(f"Region konnte nicht gesetzt werden: {e}")
+        return self.set_lora(region=region)
 
-    @op("Knoten-ID, Name, Hardware und Region ueber die API (localhost:4403)",
+    @op("LoRa-Einstellungen setzen (leere Werte bleiben): tx_power in dBm (0 = Maximum), modem_preset "
+        "(z.B. LONG_FAST), hop_limit (1-7), region. Der Knoten startet danach neu.",
+        result={'success': 'bool', 'message': 'str'})
+    def set_lora(self, tx_power: str = '', modem_preset: str = '', hop_limit: str = '', region: str = ''):
+        try:
+            changes = self.lora_changes(tx_power, modem_preset, hop_limit, region)
+            if not changes:
+                return self.fail("Keine Aenderung angegeben")
+            self.with_iface(lambda iface: self.write_lora(iface, changes))
+            return self.success("Gesetzt: " + self.describe_lora(changes), ui_reload=True)
+        except Exception as e:
+            return self.fail(f"LoRa-Einstellungen konnten nicht gesetzt werden: {e}")
+
+    @op("Namen des Knotens setzen (short_name hoechstens 4 Zeichen), wird per NodeInfo im Mesh bekannt",
+        result={'success': 'bool', 'message': 'str'})
+    def set_owner(self, long_name: str = '', short_name: str = ''):
+        try:
+            ms.check_owner(long_name, short_name)
+        except ValueError as e:
+            return self.fail(str(e))
+        try:
+            self.with_iface(lambda iface: iface.localNode.setOwner(long_name=long_name.strip(),
+                                                                   short_name=short_name.strip()))
+            self.msg(OK, f"Knotenname gesetzt: {long_name} ({short_name}).")
+            return self.success(f"Name gesetzt: {long_name} ({short_name})", ui_reload=True)
+        except Exception as e:
+            return self.fail(f"Name konnte nicht gesetzt werden: {e}")
+
+    @op("Knoten-ID, Name, Region, Modem-Preset, Sendeleistung und Hop-Limit ueber die API (localhost:4403)",
         result={'success': 'bool', 'message': 'str', 'id': 'str', 'long_name': 'str', 'short_name': 'str',
-                'region': 'str'})
+                'region': 'str', 'modem_preset': 'str', 'tx_power': 'int', 'hop_limit': 'int'})
     def node_info(self):
         try:
-            iface = self.connect()
-            try:
-                user = iface.getMyUser() or {}
-                region = self.region_enum().Name(iface.localNode.localConfig.lora.region)
-            finally:
-                iface.close()
-            return self.success(id=user.get('id', ''), long_name=user.get('longName', ''),
-                                short_name=user.get('shortName', ''), region=region)
+            return self.success(**self.with_iface(self.read_settings))
         except Exception as e:
             return self.fail(f"API nicht erreichbar: {e}")
 
@@ -757,7 +820,16 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
     # HTML
     # ------------------------------------------------------------------
 
+    def nav(self, p: b.Page, active: str):
+        items = [("Uebersicht", self.link(self.part_index), "Pruefungen und Abhilfen"),
+                 ("Einstellungen", self.link(self.part_settings), "Sendeleistung, Modem-Preset, Region, Name"),
+                 ("Meldungen", self.link(self.part_messages), "Erklaerende Meldungen der Einrichtung"),
+                 ("Konfiguration", self.link(self.part_config), "Erzeugte meshtasticd-Konfiguration und Log")]
+        bot = self.bot_link()
+        p.nav(*(items + ([bot] if bot else [])), active=active)
+
     def part_index(self, p: b.Page, params={}):
+        self.nav(p, "Uebersicht")
         p.h2("Waveshare LoRaWAN HAT - Meshtastic")
         if self.reboot_required:
             p.alert_warn("Neustart erforderlich (sudo reboot), damit SPI/UART aktiv werden.")
@@ -778,12 +850,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             self.action_btn(dict(type=self.type, op='create_bot', title="MeshtasticBot anlegen",
                                  hint="MeshtasticBot (host=localhost) als Runner anlegen, wenn der HAT bereit ist")),
         ]))
-        p.form_input('region', "Region", id='region', value=self.region or 'EU_868')
-        p(self.action_btn_parametric("Region setzen", dict(type=self.type, op='set_region', region='#region'),
-                                     hint="LoRa-Region am Knoten setzen (z.B. EU_868)"))
-        links = [w.a("Meldungen", self.link(self.part_messages), hint="Erklaerende Meldungen der Einrichtung"),
-                 w.a("Konfiguration", self.link(self.part_config), hint="Erzeugte meshtasticd-Konfiguration")]
-        p.ul(links + [x for x in [self.bot_link()] if x])
 
     def action_button(self, op_name: str) -> str:
         label, hint = self.ACTIONS.get(op_name, (op_name, op_name))
@@ -797,12 +863,35 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             text += ' ' + self.action_button(action)
         return text
 
+    def part_settings(self, p: b.Page, params={}):
+        self.nav(p, "Einstellungen")
+        p.h2("Einstellungen des Knotens")
+        try:
+            cur = self.with_iface(self.read_settings)
+            p.div(f"Knoten {w.htmlentities(cur['id'])}: {w.htmlentities(cur['long_name'])} "
+                  f"({w.htmlentities(cur['short_name'])})")
+        except Exception as e:
+            cur = {}
+            p.alert_error(w.htmlentities(f"API localhost:{self.API_PORT} nicht erreichbar: {e}"))
+        self.part_lora_form(p, cur)
+        self.part_owner_form(p, cur)
+        p.h3("Erkenntnisse")
+        p.ul([w.htmlentities(x) for x in self.FINDINGS])
+
+    def part_lora_form(self, p: b.Page, cur: dict):
+        p.h3("LoRa")
+        ms.lora_form(p, self, cur, 'hat_')
+    def part_owner_form(self, p: b.Page, cur: dict):
+        p.h3("Name")
+        ms.owner_form(p, self, cur, 'hat_')
     def part_messages(self, p: b.Page, params={}):
+        self.nav(p, "Meldungen")
         p.h2("Meldungen")
         for level, text in reversed(self.messages):
             p.div(w.badge(level, LEVEL_KIND.get(level, 'default')) + ' ' + w.htmlentities(text))
 
     def part_config(self, p: b.Page, params={}):
+        self.nav(p, "Konfiguration")
         p.h2(self.hat_config_path())
         p.pre(self.hat_config(), escape=True)
         p.h2("Journal")

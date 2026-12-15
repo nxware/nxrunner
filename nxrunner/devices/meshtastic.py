@@ -31,6 +31,8 @@ from nwebclient import dev
 
 from nxrunner.devices.meshtastic_airtime import LoraAirtime, DEFAULT_PRESET
 from nxrunner.devices.meshtastic_ui import MeshtasticRadioPages
+from nxrunner.devices.meshtastic_settings import MeshtasticSettingsPages
+from nxrunner.devices.meshtastic_chat import MeshtasticChatPages
 
 MDNS_SERVICE = '_meshtastic._tcp.local.'
 MAX_MESSAGES = 25
@@ -163,7 +165,7 @@ def preview_jpeg(data: bytes):
         ImageFile.LOAD_TRUNCATED_IMAGES = old
 
 
-class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
+class MeshtasticBot(MeshtasticRadioPages, MeshtasticSettingsPages, MeshtasticChatPages, r.BaseJobExecutor):
     """
     Verbindet sich per Serial, TCP oder BLE mit einem Meshtastic-Knoten, sendet Textnachrichten und meldet
     empfangene Pakete als Event. Fuehrt verschluesselte Jobs anderer MeshtasticBots aus (Port 256).
@@ -257,6 +259,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
         if not self.is_connected():
             return self.fail("Nicht verbunden")
         self.iface.sendText(message, destinationId=dest or '^all')
+        self.chat_sent(message, dest or '^all')
         return self.success()
 
     # --- Automations: periodische Nachrichten -------------------------------------------------------
@@ -456,6 +459,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
             self.last = message
             self.messages.appendleft(dict(time=datetime.now(), from_id=from_id, sender=self.node_name(from_id),
                                           text=message, snr=packet.get('rxSnr'), rssi=packet.get('rxRssi')))
+            self.chat_received(packet, message)
             self.emit_event('on_message', message=f'{message}')
         else:
             self.check_routing(packet, entry)
@@ -1203,6 +1207,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
     def nav(self, p: base.Page, active=None):
         """ obere Navigation, active = Titel der aktuellen Seite """
         p.nav(("Übersicht", self.link(self.part_index), "Verbindungsstatus und Nachrichten"),
+              ("Chat", self.link(self.part_chat), "Kanal und Direktnachrichten senden und lesen"),
               ("Messages", self.link(self.part_messages), f"Die letzten {MAX_MESSAGES} empfangenen Nachrichten"),
               ("Pakete", self.link(self.part_packets), f"Log der letzten {MAX_PACKETS} eingehenden Pakete, auch fehlerhafte"),
               ("Jobs", self.link(self.part_jobs), f"Verschlüsselte Jobs über Port {JOB_PORT}"),
@@ -1212,6 +1217,7 @@ class MeshtasticBot(MeshtasticRadioPages, r.BaseJobExecutor):
               ("Funkstatus", self.link(self.part_radio), "LoRa-Einstellungen, Sendezeit und Telemetrie"),
               ("Devices", self.link(self.part_devices), "Verfügbare Meshtastic-Geräte"),
               ("GPIO", self.link(self.part_gpios), "Remote Hardware"),
+              ("Einstellungen", self.link(self.part_settings), "Sendeleistung, Preset, Name, Bild-Nachforderungen"),
               active=active)
 
     def part_status(self, p: base.Page):

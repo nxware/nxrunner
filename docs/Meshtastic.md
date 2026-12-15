@@ -41,6 +41,7 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | Seite | Inhalt |
 |---|---|
 | Übersicht | Verbindungsstatus, Textnachricht senden |
+| Chat | Kanal (`^all`) und Direktnachrichten je Knoten als Chat, gesendete und empfangene Texte (ab Start des Runners), Senden mit Enter, lädt alle 3 s nach (`op=chat_send text [dest]`, `op=chat_messages [peer] [since]`) |
 | Messages | die letzten 25 empfangenen Textnachrichten (Port 1) |
 | Pakete | Log der letzten 200 eingehenden Pakete (Port, Größe, SNR/RSSI, Hops, Rohdaten); fehlerhafte (nicht entschlüsselbar, Exception, Job nicht entschlüsselbar) und verworfene (unbekannte Kennung, ungültiger Header, Wiederholung) sind markiert und filterbar
 | Jobs | Job an einen Knoten senden, gesendete Jobs mit Ergebnissen, empfangene Jobs |
@@ -50,6 +51,7 @@ Alle Knoten, die sich gegenseitig Jobs schicken sollen, brauchen **dieselbe Schl
 | Funkstatus | Sendezeit (Preset, Region, Telemetrie `airUtilTx`, Duty-Cycle-Pause, Sendezeit je Paketgröße), alle Felder der LoRa-Konfiguration, Kanäle (ohne Schlüssel), letzte Telemetrie des eigenen Knotens |
 | Devices | verbundenes Gerät mit Trennen-Button; Meshtastic-Geräte an seriellen Ports, per mDNS im Netz und per Bluetooth LE |
 | GPIO | Remote Hardware (in Arbeit) |
+| Einstellungen | LoRa: Sendeleistung, Modem-Preset, Hop-Limit, Region (`op=set_lora`, Knoten startet neu); Name (`op=set_owner`); Bilder und Pakete: Nachforderungen je Bild (`image_max_rounds`), Wartezeit bis Nachforderung, Mindestanteil, JPEG-Qualität, max. Pakete je Bild, Pause zwischen Paketen (`op=set_bot_settings`, gilt bis zum Neustart des Runners); Erkenntnisse aus den Funktests |
 
 Die Paketzahl bei gesendeten Bildern und Jobs (z.B. `84/84 Pakete`) zählt nur die an das Funkmodul übergebenen Pakete. Lehnt das Funkmodul ein Paket ab (Routing-Fehler wie `DUTY_CYCLE_LIMIT`), wird das über die Paket-ID zugeordnet: Bilder und Jobs zeigen dann „n vom Funkmodul abgelehnt“ mit den Gründen, das Paket-Log nennt Nachricht und Paketnummer.
 

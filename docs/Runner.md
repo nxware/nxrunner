@@ -444,7 +444,7 @@ Seite `page_flow`: Vollbild-Anzeige nur mit dem Flow-Wert (auch mobil), aktualis
 
 ### WaveshareLoRaWanHat
 
-`nxrunner.hw.hats:WaveshareLoRaWanHat(region=None, gps=True, setup=True, setup_boot=True, restart=True, cs=21, irq=16, busy=20, reset=18, ant_sw=6, spidev="spidev0.0", gps_port=None, bot=True, bot_type="mb", bot_args=None)`, type `lora_hat`, benötigt `meshtastic` und den Dienst `meshtasticd`
+`nxrunner.hw.hats:WaveshareLoRaWanHat(region=None, gps=True, setup=True, setup_boot=True, restart=True, cs=21, irq=16, busy=20, reset=18, ant_sw=6, spidev="spidev0.0", gps_port=None, bot=True, bot_type="mb", bot_args=None, tx_power=10)`, type `lora_hat`, benötigt `meshtastic` und den Dienst `meshtasticd`
 
 Betreibt den Waveshare SX1262 LoRaWAN/GNSS HAT am Raspberry Pi mit Meshtastic (Linux Native, `meshtasticd`).
 Beim Laden wird eingerichtet und geprüft, jeder Schritt wird mit einer erklärenden Meldung geloggt:
@@ -466,12 +466,16 @@ Ohne root wird `sudo -n` verwendet. Nachrichten senden/empfangen übernimmt der 
 | `op=set_region region` | LoRa-Region setzen |
 | `op=node_info` | Knoten-ID, Name und Region über die API |
 | `op=journal [lines=50]` | letzte Log-Zeilen von `meshtasticd` |
+| `op=set_lora [tx_power] [modem_preset] [hop_limit] [region]` | LoRa-Einstellungen setzen, leere Werte bleiben (Knoten startet neu) |
+| `op=set_owner long_name short_name` | Namen des Knotens setzen |
 | `op=create_bot` | `MeshtasticBot(host="localhost")` als Runner `bot_type` anlegen, wenn der HAT bereit ist |
 | `op=install_meshtasticd [channel=beta]` | Paketquelle `network:Meshtastic:beta` (OBS, `Debian_12/13` bzw. `Raspbian_12/13` für 32-Bit) eintragen, `meshtasticd` per apt installieren und einrichten (Hintergrund) |
 | `op=install_python_module` | Python-Modul `meshtastic` per pip installieren (Hintergrund) |
 | `op=setup_boot` | SPI/UART-Zeilen in `config.txt` eintragen |
 | `op=serial_console` | serielle Linux-Konsole abschalten, UART für GNSS aktivieren (`raspi-config nonint`) |
 | `op=reboot` | Raspberry Pi neu starten |
+
+Navigation: Übersicht, Einstellungen (Sendeleistung, Modem-Preset, Hop-Limit, Region, Name und kurze Test-Erkenntnisse), Meldungen, Konfiguration, MeshtasticBot. Beim Laden wird `tx_power` (Standard 10 dBm) gesetzt, solange der Knoten auf Maximum steht: mit 22 dBm kamen lange Pakete (NodeInfo, 120 Byte) nicht an. Der Runner nutzt die TCP-Verbindung des MeshtasticBot, weil meshtasticd nur einen Client erlaubt.
 
 Die Seite zeigt je Prüfung in der Spalte „Abhilfe“ einen Button mit der passenden Operation (z.B. „meshtasticd installieren“, „Dienst starten“, „Pi neu starten“).
 
