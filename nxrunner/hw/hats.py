@@ -5,7 +5,9 @@ HATs fuer den Raspberry Pi
         lora_hat: nxrunner.hw.hats:WaveshareLoRaWanHat()
         lora_hat: nxrunner.hw.hats:WaveshareLoRaWanHat(region="EU_868", gps=True, restart=True)
 """
+import importlib
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -24,9 +26,13 @@ ERROR = 'error'
 LEVEL_KIND = {OK: 'success', WARN: 'warn', ERROR: 'error'}
 
 
-def check_result(name: str, level: str, message: str, hint: str = '') -> dict:
-    """ Ergebnis einer Pruefung: level ok, warn oder error, hint erklaert die Abhilfe """
-    return {'name': name, 'level': level, 'ok': level != ERROR, 'message': message, 'hint': hint}
+def check_result(name: str, level: str, message: str, hint: str = '', action: str = None) -> dict:
+    """
+    Ergebnis einer Pruefung: level ok, warn oder error, hint erklaert die Abhilfe,
+    action ist die Operation, die das Problem behebt (Button in der Abhilfe-Spalte)
+    """
+    return {'name': name, 'level': level, 'ok': level != ERROR, 'message': message, 'hint': hint,
+            'action': action if level != OK else None}
 
 
 def read_text(path: str, default: str = '') -> str:
@@ -47,7 +53,7 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         - /etc/meshtasticd/config.d/waveshare-lorawan-hat.yaml mit den Pins des HATs (und GNSS)
         - Dienst meshtasticd aktivieren und bei geaenderter Konfiguration neu starten
         - Region setzen (Arg region, z.B. EU_868), solange am Knoten keine gesetzt ist
-        - mit bot=True einen MeshtasticBot(host="localhost") anlegen, sobald alles bereit ist
+        - einen MeshtasticBot(host="localhost") anlegen, sobald alles bereit ist (bot=False schaltet das ab)
 
       op=check                       alle Pruefungen ausfuehren
       op=setup                       Konfiguration (erneut) einrichten
@@ -56,6 +62,13 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
       op=node_info                   Knoten-ID, Name und Region ueber die API (localhost:4403)
       op=journal [lines]             letzte Log-Zeilen von meshtasticd
       op=create_bot                  MeshtasticBot(host="localhost") als Runner bot_type (mb) anlegen
+      op=install_meshtasticd [channel=beta]  meshtasticd aus der Meshtastic-Paketquelle (OBS) installieren
+      op=install_python_module       Python-Modul meshtastic per pip installieren
+      op=setup_boot                  SPI/UART in config.txt eintragen
+      op=serial_console              serielle Linux-Konsole abschalten (UART fuer GNSS)
+      op=reboot                      Raspberry Pi neu starten
+
+      Die Seite zeigt je Pruefung in der Spalte Abhilfe einen Button mit der behebenden Operation.
 
       Nachrichten senden/empfangen: MeshtasticBot mit host="localhost" (type mb), Args fuer ihn in bot_args
     """
@@ -72,14 +85,35 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
                   'enable_uart=1': "UART fuer das GNSS-Modul L76K"}
     API_PORT = 4403
 
+    # Pakete laut https://meshtastic.org/docs/meshtasticd/installation/debian/ bzw. .../raspbian/ (32-Bit)
+    OBS_URL = 'http://download.opensuse.org/repositories/network:/Meshtastic:/{channel}/{dist}/'
+    OBS_KEY = 'https://download.opensuse.org/repositories/network:Meshtastic:{channel}/{dist}/Release.key'
+    APT_LIST = '/etc/apt/sources.list.d/network:Meshtastic:{channel}.list'
+    APT_KEY = '/etc/apt/trusted.gpg.d/network_Meshtastic_{channel}.gpg'
+
+    # Operation -> (Beschriftung, Tooltip) der Buttons in der Abhilfe-Spalte
+    ACTIONS = {
+        'install_meshtasticd': ("meshtasticd installieren",
+                                "Paketquelle von Meshtastic (OBS) eintragen, meshtasticd per apt installieren "
+                                "und danach einrichten (dauert einige Minuten)"),
+        'setup_boot': ("config.txt einrichten", "SPI- und UART-Zeilen in config.txt eintragen (danach Neustart)"),
+        'reboot': ("Pi neu starten", "Raspberry Pi neu starten, damit SPI/UART aktiv werden"),
+        'serial_console': ("Konsole abschalten", "Linux-Konsole auf der seriellen Schnittstelle abschalten, "
+                                                 "UART fuer das GNSS-Modul freigeben (danach Neustart)"),
+        'setup': ("Einrichten", "meshtasticd-Konfiguration des HATs schreiben und Dienst (neu) starten"),
+        'restart': ("Dienst starten", "meshtasticd (neu) starten"),
+        'journal': ("Log anzeigen", "Letzte Log-Zeilen von meshtasticd anzeigen"),
+        'install_python_module': ("meshtastic installieren", "Python-Modul meshtastic per pip installieren"),
+    }
+
     def __init__(self, region: str = None, gps: bool = True, setup: bool = True, setup_boot: bool = True,
                  restart: bool = True, cs: int = 21, irq: int = 16, busy: int = 20, reset: int = 18,
-                 ant_sw: int = 6, spidev: str = 'spidev0.0', gps_port: str = None, bot: bool = False,
+                 ant_sw: int = 6, spidev: str = 'spidev0.0', gps_port: str = None, bot: bool = True,
                  bot_type: str = 'mb', bot_args: dict = None, args=None):
         super().__init__('lora_hat')
         self.region = region
         self.gps = str(gps).lower() not in ('false', '0', 'no')
-        self.setup_boot = str(setup_boot).lower() not in ('false', '0', 'no')
+        self.boot_setup_enabled = str(setup_boot).lower() not in ('false', '0', 'no')
         self.restart_on_change = str(restart).lower() not in ('false', '0', 'no')
         # Pins (BCM) laut meshtastic/firmware bin/config.d/lora-waveshare-sxxx.yaml, TXEN an BCM 6 (Waveshare-Wiki)
         self.pins = {'CS': int(cs), 'IRQ': int(irq), 'Busy': int(busy), 'Reset': int(reset),
@@ -93,6 +127,7 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         self.messages = []
         self.checks = []
         self.reboot_required = False
+        self.busy = None  # laufende Hintergrund-Aktion (z.B. Installation)
         if str(setup).lower() not in ('false', '0', 'no'):
             self.load()
 
@@ -216,16 +251,18 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         missing = [line for line in self.boot_lines() if line not in text.split()]
         if missing:
             return check_result("config.txt", ERROR, f"In {path} fehlt: {', '.join(missing)}",
-                                "op=setup traegt die Zeilen ein, danach neu starten (sudo reboot).")
+                                "Zeilen eintragen, danach neu starten.", 'setup_boot')
         return check_result("config.txt", OK, f"SPI und UART sind in {path} aktiviert.")
 
     def check_spi(self) -> dict:
         dev = '/dev/' + self.spidev
         if os.path.exists(dev):
             return check_result("SPI", OK, f"{dev} vorhanden, der SX1262 ist ansprechbar.")
-        hint = "Neustart noetig, damit SPI aktiv wird." if self.reboot_required else \
-            "SPI aktivieren (dtparam=spi=on in config.txt) und neu starten."
-        return check_result("SPI", ERROR, f"{dev} fehlt, SPI ist nicht aktiv.", hint)
+        if self.reboot_required or self.check_boot_config()['level'] == OK:
+            return check_result("SPI", ERROR, f"{dev} fehlt, SPI ist nicht aktiv.",
+                                "Neustart noetig, damit SPI aktiv wird.", 'reboot')
+        return check_result("SPI", ERROR, f"{dev} fehlt, SPI ist nicht aktiv.",
+                            "SPI aktivieren (dtparam=spi=on in config.txt) und neu starten.", 'setup_boot')
 
     def check_gpio(self) -> dict:
         chips = sorted(n for n in os.listdir('/dev') if n.startswith('gpiochip')) if os.path.isdir('/dev') else []
@@ -240,28 +277,35 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         cmdline = next((read_text(p) for p in self.BOOT_CMDLINES if os.path.isfile(p)), '')
         if 'console=serial0' in cmdline or 'console=ttyS0' in cmdline or 'console=ttyAMA0' in cmdline:
             return check_result("GNSS", WARN, "Auf der seriellen Schnittstelle laeuft die Linux-Konsole.",
-                                "raspi-config > Interface > Serial: Login-Shell nein, Hardware ja.")
+                                "Login-Shell auf der seriellen Schnittstelle abschalten, Hardware-UART an.",
+                                'serial_console')
         if not os.path.exists(self.gps_port):
+            boot_ok = self.check_boot_config()['level'] == OK
             return check_result("GNSS", WARN, f"{self.gps_port} fehlt, das GNSS-Modul wird nicht gelesen.",
-                                "enable_uart=1 in config.txt setzen und neu starten.")
+                                "Neustart noetig, damit der UART aktiv wird." if boot_ok else
+                                "enable_uart=1 in config.txt setzen und neu starten.",
+                                'reboot' if boot_ok else 'setup_boot')
         return check_result("GNSS", OK, f"GNSS-Modul an {self.gps_port}.")
 
     def check_meshtasticd(self) -> dict:
         exe = shutil.which('meshtasticd') or ('/usr/bin/meshtasticd' if os.path.exists('/usr/bin/meshtasticd') else None)
         if exe:
             return check_result("meshtasticd", OK, f"Installiert: {exe}")
+        if self.busy:
+            return check_result("meshtasticd", WARN, f"meshtasticd ist nicht installiert ({self.busy} laeuft).",
+                                "Fortschritt unter Meldungen.")
         return check_result("meshtasticd", ERROR, "meshtasticd ist nicht installiert.",
-                            "Paket meshtasticd installieren, siehe https://meshtastic.org/docs/software/linux/"
-                            "installation/ (z.B. per apt aus dem OBS-Repository), danach op=setup.")
+                            "Paket meshtasticd aus der Meshtastic-Paketquelle (OBS, beta) per apt installieren, "
+                            "siehe https://meshtastic.org/docs/meshtasticd/installation/", 'install_meshtasticd')
 
     def check_hat_config(self) -> dict:
         path = self.hat_config_path()
         current = read_text(path, None)
         if current is None:
-            return check_result("HAT-Konfiguration", ERROR, f"{path} fehlt.", "op=setup legt die Datei an.")
+            return check_result("HAT-Konfiguration", ERROR, f"{path} fehlt.", "Datei anlegen.", 'setup')
         if current != self.hat_config():
             return check_result("HAT-Konfiguration", WARN, f"{path} weicht von den Pins des Runners ab.",
-                                "op=setup schreibt die Datei neu.")
+                                "Datei neu schreiben.", 'setup')
         return check_result("HAT-Konfiguration", OK, f"{path} passt (SX1262, Pins {self.pins}).")
 
     def check_conflicts(self) -> dict:
@@ -273,7 +317,7 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             lora.append('config.yaml')
         if lora:
             return check_result("Konflikte", WARN, f"Weitere LoRa-Konfigurationen: {', '.join(lora)}",
-                                "Nur eine LoRa-Konfiguration aktiv lassen, die anderen entfernen/auskommentieren.")
+                                f"Nur eine LoRa-Konfiguration aktiv lassen, die anderen in {d} entfernen.")
         return check_result("Konflikte", OK, "Keine weiteren LoRa-Konfigurationen.")
 
     def check_service(self) -> dict:
@@ -281,19 +325,22 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         if active == 'active':
             return check_result("Dienst", OK, f"meshtasticd laeuft (enabled: {enabled}).")
         return check_result("Dienst", ERROR, f"meshtasticd laeuft nicht (active: {active}, enabled: {enabled}).",
-                            "op=journal zeigt die Ursache, op=restart startet den Dienst.")
+                            "Dienst starten, das Log zeigt die Ursache.", 'restart')
 
     def check_api(self) -> dict:
         if self.api_reachable():
             return check_result("API", OK, f"Meshtastic-API auf localhost:{self.API_PORT} erreichbar.")
         return check_result("API", WARN, f"localhost:{self.API_PORT} nicht erreichbar.",
-                            "meshtasticd starten; Clients (App, MeshtasticBot host=localhost) verbinden sich hier.")
+                            "meshtasticd starten; Clients (App, MeshtasticBot host=localhost) verbinden sich hier.",
+                            'restart')
 
     def check_python_module(self) -> dict:
         import importlib.util
         if importlib.util.find_spec('meshtastic') is not None:
             return check_result("Python meshtastic", OK, "Modul meshtastic installiert (Region, Knoten-Infos).")
-        return check_result("Python meshtastic", WARN, "Modul meshtastic fehlt.", "pip install meshtastic")
+        return check_result("Python meshtastic", WARN, "Modul meshtastic fehlt.",
+                            "pip install meshtastic (fuer Region, Knoten-Info und MeshtasticBot)",
+                            'install_python_module')
 
     def run_checks(self) -> list:
         checks = [self.check_platform()]
@@ -407,7 +454,7 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             self.auto_create_bot()
 
     def setup_all(self):
-        if self.setup_boot and self.check_raspberry_pi()['level'] == OK:
+        if self.boot_setup_enabled and self.check_raspberry_pi()['level'] == OK:
             self.setup_boot_config()
         if self.check_meshtasticd()['level'] != OK:
             self.msg(ERROR, "meshtasticd ist nicht installiert, siehe https://meshtastic.org/docs/software/linux/"
@@ -415,6 +462,75 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             return
         changed = self.setup_hat_config()
         self.setup_service(changed)
+
+    # ------------------------------------------------------------------
+    # Abhilfen (Installation, Neustart, serielle Konsole)
+    # ------------------------------------------------------------------
+
+    def apt_dist(self) -> str:
+        """ OBS-Distribution: Raspbian_12/13 fuer 32-Bit Raspberry Pi OS, sonst Debian_12/13 (auch 64-Bit Pi OS) """
+        osr = dict(line.split('=', 1) for line in read_text('/etc/os-release').splitlines() if '=' in line)
+        name, version = osr.get('NAME', '').strip('"'), osr.get('VERSION_ID', '').strip('"')
+        if version not in ('12', '13'):
+            raise ValueError(f"{name} {version} wird nicht unterstuetzt (nur Debian/Raspberry Pi OS 12 und 13)")
+        return ('Raspbian_' if name.startswith('Raspbian') else 'Debian_') + version
+
+    def start_background(self, name: str, func) -> dict:
+        """ laengere Aktion im Hintergrund ausfuehren, danach alle Pruefungen erneut """
+        if self.busy:
+            return self.fail(f"{self.busy} laeuft bereits")
+        self.busy = name
+
+        def run():
+            try:
+                func()
+            except Exception as e:
+                self.msg(ERROR, f"{name} fehlgeschlagen: {e}")
+            finally:
+                self.busy = None
+                self.report_checks()
+        threading.Thread(target=run, daemon=True, name='lora_hat_background').start()
+        return self.success(f"{name} gestartet, Fortschritt unter Meldungen", ui_reload=True)
+
+    def run_step(self, text: str, cmd: list, timeout: int = 600, root: bool = True):
+        """ Schritt einer Installation mit Meldung ausfuehren, bei Fehler RuntimeError """
+        self.msg(OK, text + " ...")
+        code, out = self.run_cmd(cmd, root=root, timeout=timeout)
+        if code != 0:
+            raise RuntimeError(f"{text}: {out[-500:]}")
+        return out
+
+    def install_meshtasticd_steps(self, channel: str = 'beta'):
+        """ Paketquelle eintragen und meshtasticd per apt installieren, danach einrichten """
+        fmt = dict(channel=channel, dist=self.apt_dist())
+        self.msg(OK, f"meshtasticd wird aus der Meshtastic-Paketquelle {channel} ({fmt['dist']}) installiert.")
+        if not self.write_file(self.APT_LIST.format(**fmt), f"deb {self.OBS_URL.format(**fmt)} /\n"):
+            raise RuntimeError("Paketquelle konnte nicht eingetragen werden")
+        key_cmd = (f"curl -fsSL {shlex.quote(self.OBS_KEY.format(**fmt))} | gpg --dearmor --yes "
+                   f"-o {shlex.quote(self.APT_KEY.format(**fmt))}")
+        self.run_step("Schluessel der Paketquelle laden", ['sh', '-c', key_cmd], 120)
+        self.run_step("Paketlisten aktualisieren (apt-get update)", ['apt-get', 'update'], 900)
+        self.run_step("meshtasticd installieren (apt-get install, dauert auf dem Pi Zero einige Minuten)",
+                      ['sh', '-c', 'DEBIAN_FRONTEND=noninteractive apt-get install -y meshtasticd'], 1800)
+        self.msg(OK, "meshtasticd ist installiert, jetzt wird der HAT eingerichtet.")
+        self.setup_all()
+        if self.bot and not self.reboot_required:
+            self.auto_create_bot()
+
+    def install_python_module_steps(self):
+        """ Python-Modul meshtastic per pip installieren (ohne venv mit --user) """
+        cmd = [sys.executable, '-m', 'pip', 'install', 'meshtastic']
+        if sys.prefix == sys.base_prefix:
+            cmd.insert(4, '--user')
+        self.msg(OK, "Python-Modul meshtastic wird per pip installiert ...")
+        code, out = self.run_cmd(cmd, timeout=1800)
+        if code != 0 and 'externally-managed' in out:
+            self.msg(WARN, "System-Python ist extern verwaltet (PEP 668), Installation mit --break-system-packages.")
+            code, out = self.run_cmd(cmd + ['--break-system-packages'], timeout=1800)
+        if code != 0:
+            raise RuntimeError(out[-500:])
+        importlib.invalidate_caches()
+        self.msg(OK, "Python-Modul meshtastic installiert.")
 
     # ------------------------------------------------------------------
     # Meshtastic-API
@@ -596,6 +712,42 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         except Exception as e:
             return self.fail(f"MeshtasticBot konnte nicht angelegt werden: {e}")
 
+    @op("meshtasticd aus der Meshtastic-Paketquelle (OBS) per apt installieren und einrichten, im Hintergrund",
+        result={'success': 'bool', 'message': 'str'})
+    def install_meshtasticd(self, channel: str = 'beta'):
+        if channel not in ('beta', 'alpha'):
+            return self.fail("channel muss beta oder alpha sein")
+        return self.start_background("Installation meshtasticd", lambda: self.install_meshtasticd_steps(channel))
+
+    @op("Python-Modul meshtastic per pip installieren, im Hintergrund", result={'success': 'bool', 'message': 'str'})
+    def install_python_module(self):
+        return self.start_background("Installation meshtastic (pip)", self.install_python_module_steps)
+
+    @op("SPI- und UART-Zeilen in config.txt eintragen (danach Neustart)",
+        result={'success': 'bool', 'message': 'str', 'reboot_required': 'bool'})
+    def setup_boot(self):
+        changed = self.setup_boot_config()
+        self.report_checks()
+        return self.success("config.txt geaendert, bitte neu starten" if changed else "config.txt ist aktuell",
+                            reboot_required=self.reboot_required, ui_reload=True)
+
+    @op("Linux-Konsole auf der seriellen Schnittstelle abschalten, Hardware-UART fuer GNSS aktivieren",
+        result={'success': 'bool', 'message': 'str'})
+    def serial_console(self):
+        for args in (['do_serial_cons', '1'], ['do_serial_hw', '0']):
+            code, out = self.run_cmd(['raspi-config', 'nonint'] + args, root=True, timeout=60)
+            if code != 0:
+                return self.fail(f"raspi-config {' '.join(args)}: {out}")
+        self.reboot_required = True
+        self.msg(WARN, "Serielle Konsole abgeschaltet, UART aktiv. Neustart erforderlich.")
+        return self.success("Serielle Konsole abgeschaltet, bitte neu starten", ui_reload=True)
+
+    @op("Raspberry Pi neu starten", result={'success': 'bool', 'message': 'str'})
+    def reboot(self):
+        self.msg(WARN, "Raspberry Pi wird neu gestartet.")
+        code, out = self.run_cmd(['systemctl', 'reboot'], root=True)
+        return self.success("Neustart ausgeloest") if code == 0 else self.fail(f"Neustart fehlgeschlagen: {out}")
+
     @op("Letzte Log-Zeilen von meshtasticd (journalctl)", result={'success': 'bool', 'message': 'str', 'log': 'str'})
     def journal(self, lines: int = 50):
         code, out = self.run_cmd(['journalctl', '-u', self.SERVICE, '-n', str(int(lines)), '--no-pager'], root=True)
@@ -609,8 +761,10 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         p.h2("Waveshare LoRaWAN HAT - Meshtastic")
         if self.reboot_required:
             p.alert_warn("Neustart erforderlich (sudo reboot), damit SPI/UART aktiv werden.")
-        rows = [[w.badge(c['level'], LEVEL_KIND[c['level']], c['hint'] or None), c['name'], c['message'], c['hint']]
-                for c in (self.checks or self.run_checks())]
+        if self.busy:
+            p.alert_info(f"{self.busy} laeuft im Hintergrund, Fortschritt unter Meldungen.")
+        rows = [[w.badge(c['level'], LEVEL_KIND[c['level']], c['hint'] or None), c['name'], c['message'],
+                 self.remedy_html(c)] for c in (self.checks or self.run_checks())]
         p(w.table([['Status', 'Pruefung', 'Ergebnis', 'Abhilfe']] + rows))
         p.div(" ".join([
             self.action_btn(dict(type=self.type, op='check', title="Pruefen",
@@ -630,6 +784,18 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         links = [w.a("Meldungen", self.link(self.part_messages), hint="Erklaerende Meldungen der Einrichtung"),
                  w.a("Konfiguration", self.link(self.part_config), hint="Erzeugte meshtasticd-Konfiguration")]
         p.ul(links + [x for x in [self.bot_link()] if x])
+
+    def action_button(self, op_name: str) -> str:
+        label, hint = self.ACTIONS.get(op_name, (op_name, op_name))
+        return self.action_btn(dict(type=self.type, op=op_name), label=label, hint=hint)
+
+    def remedy_html(self, check: dict) -> str:
+        """ Abhilfe-Spalte: Erklaerung und, falls moeglich, Button der behebenden Operation """
+        text = w.htmlentities(check['hint']) if check['level'] != OK else ''
+        action = check.get('action')
+        if action and not self.busy:
+            text += ' ' + self.action_button(action)
+        return text
 
     def part_messages(self, p: b.Page, params={}):
         p.h2("Meldungen")

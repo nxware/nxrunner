@@ -444,7 +444,7 @@ Seite `page_flow`: Vollbild-Anzeige nur mit dem Flow-Wert (auch mobil), aktualis
 
 ### WaveshareLoRaWanHat
 
-`nxrunner.hw.hats:WaveshareLoRaWanHat(region=None, gps=True, setup=True, setup_boot=True, restart=True, cs=21, irq=16, busy=20, reset=18, ant_sw=6, spidev="spidev0.0", gps_port=None, bot=False, bot_type="mb", bot_args=None)`, type `lora_hat`, benötigt `meshtastic` und den Dienst `meshtasticd`
+`nxrunner.hw.hats:WaveshareLoRaWanHat(region=None, gps=True, setup=True, setup_boot=True, restart=True, cs=21, irq=16, busy=20, reset=18, ant_sw=6, spidev="spidev0.0", gps_port=None, bot=True, bot_type="mb", bot_args=None)`, type `lora_hat`, benötigt `meshtastic` und den Dienst `meshtasticd`
 
 Betreibt den Waveshare SX1262 LoRaWAN/GNSS HAT am Raspberry Pi mit Meshtastic (Linux Native, `meshtasticd`).
 Beim Laden wird eingerichtet und geprüft, jeder Schritt wird mit einer erklärenden Meldung geloggt:
@@ -453,7 +453,7 @@ Beim Laden wird eingerichtet und geprüft, jeder Schritt wird mit einer erkläre
 - `/etc/meshtasticd/config.d/waveshare-lorawan-hat.yaml`: SX1262, `DIO2_AS_RF_SWITCH`, Pins CS 21, IRQ 16, Busy 20, Reset 18, `SX126X_ANT_SW` 6 (BCM, wie `lora-waveshare-sxxx.yaml` von Meshtastic), GNSS an `/dev/ttyS0` (Pi 5: `/dev/ttyAMA0`)
 - Dienst `meshtasticd` aktivieren, bei geänderter Konfiguration neu starten
 - Region (Arg `region`, z.B. `EU_868`) setzen, solange am Knoten `UNSET` steht
-- mit `bot=True`: `MeshtasticBot(host="localhost", **bot_args)` als Runner `bot_type` anlegen, sobald die API erreichbar ist und keine Prüfung fehlschlägt (ein schon konfigurierter Bot wird nicht doppelt angelegt)
+- `MeshtasticBot(host="localhost", **bot_args)` als Runner `bot_type` anlegen, sobald die API erreichbar ist und keine Prüfung fehlschlägt (ein schon konfigurierter Bot wird nicht doppelt angelegt, `bot=False` schaltet das ab)
 - Prüfungen: Linux, Raspberry Pi, config.txt, SPI, GPIO, GNSS/serielle Konsole, meshtasticd, HAT-Konfiguration, Konflikte, Dienst, API `localhost:4403`, Python-Modul
 
 Ohne root wird `sudo -n` verwendet. Nachrichten senden/empfangen übernimmt der `MeshtasticBot` (siehe `bot`, `op=create_bot`).
@@ -467,6 +467,13 @@ Ohne root wird `sudo -n` verwendet. Nachrichten senden/empfangen übernimmt der 
 | `op=node_info` | Knoten-ID, Name und Region über die API |
 | `op=journal [lines=50]` | letzte Log-Zeilen von `meshtasticd` |
 | `op=create_bot` | `MeshtasticBot(host="localhost")` als Runner `bot_type` anlegen, wenn der HAT bereit ist |
+| `op=install_meshtasticd [channel=beta]` | Paketquelle `network:Meshtastic:beta` (OBS, `Debian_12/13` bzw. `Raspbian_12/13` für 32-Bit) eintragen, `meshtasticd` per apt installieren und einrichten (Hintergrund) |
+| `op=install_python_module` | Python-Modul `meshtastic` per pip installieren (Hintergrund) |
+| `op=setup_boot` | SPI/UART-Zeilen in `config.txt` eintragen |
+| `op=serial_console` | serielle Linux-Konsole abschalten, UART für GNSS aktivieren (`raspi-config nonint`) |
+| `op=reboot` | Raspberry Pi neu starten |
+
+Die Seite zeigt je Prüfung in der Spalte „Abhilfe“ einen Button mit der passenden Operation (z.B. „meshtasticd installieren“, „Dienst starten“, „Pi neu starten“).
 
 ### ElrsDisplay
 
