@@ -114,11 +114,11 @@ def test_ok_check_has_no_action():
 
 
 def test_apt_dist(tmp_path, monkeypatch):
-    import nxrunner.hw.hats as hats
+    from nxrunner.hw.hats import waveshare
     hat = make_hat(tmp_path)
-    monkeypatch.setattr(hats, 'read_text', lambda path, default='': 'NAME="Debian GNU/Linux"\nVERSION_ID="12"\n')
+    monkeypatch.setattr(waveshare, 'read_text', lambda path, default='': 'NAME="Debian GNU/Linux"\nVERSION_ID="12"\n')
     assert hat.apt_dist() == 'Debian_12'
-    monkeypatch.setattr(hats, 'read_text', lambda path, default='': 'NAME="Raspbian GNU/Linux"\nVERSION_ID="13"\n')
+    monkeypatch.setattr(waveshare, 'read_text', lambda path, default='': 'NAME="Raspbian GNU/Linux"\nVERSION_ID="13"\n')
     assert hat.apt_dist() == 'Raspbian_13'
 
 

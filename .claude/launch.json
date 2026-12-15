@@ -24,6 +24,12 @@
       "runtimeExecutable": "python",
       "runtimeArgs": ["-m", "nwebclient.runner", "--rest", "--port", "7374", "--executor", "nxrunner.audio:MorseSoundcard"],
       "port": 7374
+    },
+    {
+      "name": "respeaker-test",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "nwebclient.runner", "--rest", "--port", "7375", "--executor", "nxrunner.hw.hats:Respeaker2MicHat"],
+      "port": 7375
     }
   ]
 }

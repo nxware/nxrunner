@@ -34,7 +34,8 @@ Registrierte Runner (Entry-Points `nweb_runner` in `pyproject.toml`, ladbar übe
 | `joystick` | `nxrunner.hw.i2c:JoystickM5` | M5Stack Joystick 2 per I2C | `smbus2` |
 | `fs3000` | `nxrunner.hw.i2c:FS3000` | Renesas FS3000 Luftstromsensor per I2C | `smbus2` |
 | `elrs_display` | `nxrunner.hw.elrs:ElrsDisplay` | Kanalwerte eines ExpressLRS-Empfängers, Bindings auf Jobs | |
-| `lora_hat` | `nxrunner.hw.hats:WaveshareLoRaWanHat` | Waveshare SX1262 LoRaWAN/GNSS HAT als Meshtastic-Knoten (meshtasticd) | `meshtastic` |
+| `lora_hat` | `nxrunner.hw.hats:WaveshareLoRaWanHat` | Waveshare SX1262 LoRaWAN/GNSS HAT als Meshtastic-Knoten (meshtasticd, [HATS.md](HATS.md)) | `meshtastic` |
+| `respeaker_hat` | `nxrunner.hw.hats:Respeaker2MicHat` | ReSpeaker 2-Mics Pi HAT v1.0 als Soundkarte ([HATS.md](HATS.md)) | `sounddevice` |
 | `audio_convert` | `nxrunner.audio:Convert` | WAV nach MP3 konvertieren | `pydub` (+ ffmpeg) |
 | `pihole_api` | `nxrunner.apis:PiHoleApi` | Statistik eines Pi-hole 6 | `pihole6api` |
 | `trello` | `nxrunner.apis:Trello` | Boards eines Trello-Kontos | `py-trello` |
@@ -442,42 +443,9 @@ Renesas FS3000 Luftstromsensor (I2C-Adresse `0x28`). Varianten `1005` (0 - 7,23 
 
 Seite `page_flow`: Vollbild-Anzeige nur mit dem Flow-Wert (auch mobil), aktualisiert sich alle 0,5 s per SSE (`page_flow_stream`, Ereignisse `flow` und `error_msg`). Gemessen wird nur, solange eine Anzeige verbunden ist.
 
-### WaveshareLoRaWanHat
+### HATs: WaveshareLoRaWanHat, Respeaker2MicHat
 
-`nxrunner.hw.hats:WaveshareLoRaWanHat(region=None, gps=True, setup=True, setup_boot=True, restart=True, cs=21, irq=16, busy=20, reset=18, ant_sw=6, spidev="spidev0.0", gps_port=None, bot=True, bot_type="mb", bot_args=None, tx_power=10)`, type `lora_hat`, benötigt `meshtastic` und den Dienst `meshtasticd`
-
-Betreibt den Waveshare SX1262 LoRaWAN/GNSS HAT am Raspberry Pi mit Meshtastic (Linux Native, `meshtasticd`).
-Beim Laden wird eingerichtet und geprüft, jeder Schritt wird mit einer erklärenden Meldung geloggt:
-
-- `config.txt`: `dtparam=spi=on`, `dtoverlay=spi0-0cs`, `enable_uart=1`, auf dem Pi 5 zusätzlich `dtoverlay=uart0` (danach Neustart nötig)
-- `/etc/meshtasticd/config.d/waveshare-lorawan-hat.yaml`: SX1262, `DIO2_AS_RF_SWITCH`, Pins CS 21, IRQ 16, Busy 20, Reset 18, `SX126X_ANT_SW` 6 (BCM, wie `lora-waveshare-sxxx.yaml` von Meshtastic), GNSS an `/dev/ttyS0` (Pi 5: `/dev/ttyAMA0`)
-- Dienst `meshtasticd` aktivieren, bei geänderter Konfiguration neu starten
-- Region (Arg `region`, z.B. `EU_868`) setzen, solange am Knoten `UNSET` steht
-- `MeshtasticBot(host="localhost", **bot_args)` als Runner `bot_type` anlegen, sobald die API erreichbar ist und keine Prüfung fehlschlägt (ein schon konfigurierter Bot wird nicht doppelt angelegt, `bot=False` schaltet das ab)
-- Prüfungen: Linux, Raspberry Pi, config.txt, SPI, GPIO, GNSS/serielle Konsole, meshtasticd, HAT-Konfiguration, Konflikte, Dienst, API `localhost:4403`, Python-Modul
-
-Ohne root wird `sudo -n` verwendet. Nachrichten senden/empfangen übernimmt der `MeshtasticBot` (siehe `bot`, `op=create_bot`).
-
-| Job | Beschreibung |
-|---|---|
-| `op=check` | alle Prüfungen ausführen |
-| `op=setup` | Konfiguration (erneut) einrichten |
-| `op=restart` | `meshtasticd` neu starten |
-| `op=set_region region` | LoRa-Region setzen |
-| `op=node_info` | Knoten-ID, Name und Region über die API |
-| `op=journal [lines=50]` | letzte Log-Zeilen von `meshtasticd` |
-| `op=set_lora [tx_power] [modem_preset] [hop_limit] [region]` | LoRa-Einstellungen setzen, leere Werte bleiben (Knoten startet neu) |
-| `op=set_owner long_name short_name` | Namen des Knotens setzen |
-| `op=create_bot` | `MeshtasticBot(host="localhost")` als Runner `bot_type` anlegen, wenn der HAT bereit ist |
-| `op=install_meshtasticd [channel=beta]` | Paketquelle `network:Meshtastic:beta` (OBS, `Debian_12/13` bzw. `Raspbian_12/13` für 32-Bit) eintragen, `meshtasticd` per apt installieren und einrichten (Hintergrund) |
-| `op=install_python_module` | Python-Modul `meshtastic` per pip installieren (Hintergrund) |
-| `op=setup_boot` | SPI/UART-Zeilen in `config.txt` eintragen |
-| `op=serial_console` | serielle Linux-Konsole abschalten, UART für GNSS aktivieren (`raspi-config nonint`) |
-| `op=reboot` | Raspberry Pi neu starten |
-
-Navigation: Übersicht, Einstellungen (Sendeleistung, Modem-Preset, Hop-Limit, Region, Name und kurze Test-Erkenntnisse), Meldungen, Konfiguration, MeshtasticBot. Beim Laden wird `tx_power` (Standard 10 dBm) gesetzt, solange der Knoten auf Maximum steht: mit 22 dBm kamen lange Pakete (NodeInfo, 120 Byte) nicht an. Der Runner nutzt die TCP-Verbindung des MeshtasticBot, weil meshtasticd nur einen Client erlaubt.
-
-Die Seite zeigt je Prüfung in der Spalte „Abhilfe“ einen Button mit der passenden Operation (z.B. „meshtasticd installieren“, „Dienst starten“, „Pi neu starten“).
+Runner, die einen HAT am Raspberry Pi einrichten und prüfen (`lora_hat`, `respeaker_hat`), siehe [HATS.md](HATS.md).
 
 ### ElrsDisplay
 

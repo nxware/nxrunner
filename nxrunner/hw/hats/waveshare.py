@@ -1,51 +1,27 @@
 """
-HATs fuer den Raspberry Pi
+Waveshare SX1262 LoRaWAN/GNSS HAT als Meshtastic-Knoten am Raspberry Pi
 
     Config (runners):
         lora_hat: nxrunner.hw.hats:WaveshareLoRaWanHat()
         lora_hat: nxrunner.hw.hats:WaveshareLoRaWanHat(region="EU_868", gps=True, restart=True)
 """
-import importlib
 import os
 import shlex
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
 
-from nwebclient import runner as r
 from nwebclient import base as b
 from nwebclient import web as w
 from nwebclient.runner import op
 
 from nxrunner.devices import meshtastic_settings as ms
-
-OK = 'ok'
-WARN = 'warn'
-ERROR = 'error'
-LEVEL_KIND = {OK: 'success', WARN: 'warn', ERROR: 'error'}
+from nxrunner.hw.hats.base import PiHat, check_result, read_text, OK, WARN, ERROR, LEVEL_KIND
 
 
-def check_result(name: str, level: str, message: str, hint: str = '', action: str = None) -> dict:
-    """
-    Ergebnis einer Pruefung: level ok, warn oder error, hint erklaert die Abhilfe,
-    action ist die Operation, die das Problem behebt (Button in der Abhilfe-Spalte)
-    """
-    return {'name': name, 'level': level, 'ok': level != ERROR, 'message': message, 'hint': hint,
-            'action': action if level != OK else None}
-
-
-def read_text(path: str, default: str = '') -> str:
-    try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            return f.read()
-    except OSError:
-        return default
-
-
-class WaveshareLoRaWanHat(r.BaseJobExecutor):
+class WaveshareLoRaWanHat(PiHat):
     """
       Waveshare SX1262 LoRaWAN/GNSS HAT (SX1262 868/915 MHz + L76K GNSS) am Raspberry Pi als Meshtastic-Knoten.
       Meshtastic laeuft als Linux-Native-Dienst meshtasticd, der den SX1262 per SPI ansteuert.
@@ -83,7 +59,8 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
     SERVICE = 'meshtasticd'
     CONFIG_DIR = '/etc/meshtasticd'
     CONFIG_NAME = 'waveshare-lorawan-hat.yaml'
-    BOOT_CONFIGS = ['/boot/firmware/config.txt', '/boot/config.txt']
+    HAT_NAME = 'Waveshare LoRaWAN HAT'
+    BOOT_FEATURES = 'SPI und UART'
     BOOT_CMDLINES = ['/boot/firmware/cmdline.txt', '/boot/cmdline.txt']
     BOOT_LINES = {'dtparam=spi=on': "SPI fuer den SX1262",
                   'dtoverlay=spi0-0cs': "Chip-Select steuert meshtasticd (GPIO 21), nicht der Kernel",
@@ -150,32 +127,12 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         self.bot = str(bot).lower() not in ('false', '0', 'no')
         self.bot_type = bot_type
         self.bot_args = dict(bot_args or {})
-        self.messages = []
-        self.checks = []
-        self.reboot_required = False
-        self.busy = None  # laufende Hintergrund-Aktion (z.B. Installation)
         if str(setup).lower() not in ('false', '0', 'no'):
             self.load()
 
     # ------------------------------------------------------------------
     # Meldungen und Hilfsfunktionen
     # ------------------------------------------------------------------
-
-    def msg(self, level: str, text: str):
-        """ erklaerende Meldung: ins Log und fuer die Seite merken """
-        self.messages.append((level, text))
-        del self.messages[:-100]
-        if level == ERROR:
-            self.error(text)
-        else:
-            self.info(text)
-
-    @staticmethod
-    def pi_model() -> str:
-        return read_text('/proc/device-tree/model').strip('\x00 \n')
-
-    def is_pi5(self) -> bool:
-        return 'Raspberry Pi 5' in self.pi_model() or 'Raspberry Pi Compute Module 5' in self.pi_model()
 
     def boot_lines(self) -> dict:
         """ benoetigte Zeilen in config.txt -> Erklaerung, Pi 5 braucht zusaetzlich dtoverlay=uart0 """
@@ -185,39 +142,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         if not self.gps:
             lines.pop('enable_uart=1', None)
         return lines
-
-    @staticmethod
-    def is_root() -> bool:
-        return hasattr(os, 'geteuid') and os.geteuid() == 0
-
-    def run_cmd(self, cmd: list, root: bool = False, input: str = None, timeout: int = 20):
-        """ Befehl ausfuehren, mit root=True ggf. per 'sudo -n' (ohne Passwortabfrage). -> (code, ausgabe) """
-        if root and not self.is_root() and shutil.which('sudo'):
-            cmd = ['sudo', '-n'] + cmd
-        try:
-            p = subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout)
-            return p.returncode, (p.stdout + p.stderr).strip()
-        except (OSError, subprocess.SubprocessError) as e:
-            return -1, str(e)
-
-    def write_file(self, path: str, content: str) -> bool:
-        """ Datei schreiben, ohne Rechte per 'sudo -n tee' """
-        try:
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(content)
-            return True
-        except PermissionError:
-            code, out = self.run_cmd(['tee', path], root=True, input=content)
-            if code != 0:
-                self.msg(ERROR, f"Keine Rechte fuer {path}: nxrunner als root starten oder sudo ohne Passwort "
-                                f"erlauben ({out})")
-            return code == 0
-        except OSError as e:
-            self.msg(ERROR, f"{path} kann nicht geschrieben werden: {e}")
-            return False
-
-    def boot_config_path(self):
-        return next((p for p in self.BOOT_CONFIGS if os.path.isfile(p)), None)
 
     def config_d(self) -> str:
         return os.path.join(self.CONFIG_DIR, 'config.d')
@@ -254,31 +178,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
     # ------------------------------------------------------------------
     # Pruefungen
     # ------------------------------------------------------------------
-
-    def check_platform(self) -> dict:
-        if sys.platform.startswith('linux'):
-            return check_result("Linux", OK, "Laeuft unter Linux.")
-        return check_result("Linux", ERROR, f"Plattform {sys.platform}: meshtasticd und der HAT benoetigen Linux.",
-                            "nxrunner auf dem Raspberry Pi mit aufgestecktem HAT starten.")
-
-    def check_raspberry_pi(self) -> dict:
-        model = self.pi_model()
-        if 'Raspberry Pi' in model:
-            return check_result("Raspberry Pi", OK, f"Modell: {model}")
-        return check_result("Raspberry Pi", WARN, f"Kein Raspberry Pi erkannt ({model or 'unbekannt'}).",
-                            "Der HAT ist fuer die 40-Pin-Leiste des Raspberry Pi gebaut, Pins ggf. anpassen.")
-
-    def check_boot_config(self) -> dict:
-        path = self.boot_config_path()
-        if path is None:
-            return check_result("config.txt", WARN, "Keine config.txt unter /boot gefunden.",
-                                "SPI und UART manuell aktivieren (raspi-config).")
-        text = read_text(path)
-        missing = [line for line in self.boot_lines() if line not in text.split()]
-        if missing:
-            return check_result("config.txt", ERROR, f"In {path} fehlt: {', '.join(missing)}",
-                                "Zeilen eintragen, danach neu starten.", 'setup_boot')
-        return check_result("config.txt", OK, f"SPI und UART sind in {path} aktiviert.")
 
     def check_spi(self) -> dict:
         dev = '/dev/' + self.spidev
@@ -368,55 +267,14 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
                             "pip install meshtastic (fuer Region, Knoten-Info und MeshtasticBot)",
                             'install_python_module')
 
-    def run_checks(self) -> list:
-        checks = [self.check_platform()]
-        if checks[0]['level'] == ERROR:
-            return checks
-        for f in (self.check_raspberry_pi, self.check_boot_config, self.check_spi, self.check_gpio,
-                  self.check_gps, self.check_meshtasticd, self.check_hat_config, self.check_conflicts,
-                  self.check_service, self.check_api, self.check_python_module):
-            try:
-                checks.append(f())
-            except Exception as e:
-                checks.append(check_result(f.__name__, ERROR, f"Pruefung fehlgeschlagen: {e}"))
-        return checks
-
-    def report_checks(self) -> list:
-        """ Pruefungen ausfuehren und jede mit Erklaerung melden """
-        self.checks = self.run_checks()
-        for c in self.checks:
-            hint = f" -> {c['hint']}" if c['hint'] and c['level'] != OK else ''
-            self.msg(c['level'], f"[{c['name']}] {c['message']}{hint}")
-        failed = [c['name'] for c in self.checks if c['level'] == ERROR]
-        if failed:
-            self.msg(ERROR, f"Meshtastic auf dem HAT ist noch nicht betriebsbereit: {', '.join(failed)}")
-        else:
-            self.msg(OK, "Meshtastic auf dem Waveshare LoRaWAN HAT ist betriebsbereit.")
-        return self.checks
+    def check_methods(self) -> list:
+        return [self.check_raspberry_pi, self.check_boot_config, self.check_spi, self.check_gpio,
+                self.check_gps, self.check_meshtasticd, self.check_hat_config, self.check_conflicts,
+                self.check_service, self.check_api, self.check_python_module]
 
     # ------------------------------------------------------------------
     # Einrichtung
     # ------------------------------------------------------------------
-
-    def setup_boot_config(self) -> bool:
-        """ fehlende Zeilen fuer SPI und UART an config.txt anhaengen, True wenn geaendert """
-        path = self.boot_config_path()
-        if path is None:
-            self.msg(WARN, "Keine config.txt gefunden, SPI/UART bitte manuell aktivieren.")
-            return False
-        text = read_text(path)
-        missing = [line for line in self.boot_lines() if line not in text.split()]
-        if not missing:
-            self.msg(OK, f"{path}: SPI und UART sind bereits aktiviert.")
-            return False
-        add = "\n# Waveshare LoRaWAN HAT (nxrunner)\n" + "".join(f"{line}\n" for line in missing)
-        if not self.write_file(path, text.rstrip('\n') + "\n" + add):
-            return False
-        for line in missing:
-            self.msg(WARN, f"{path}: '{line}' eingetragen ({self.boot_lines()[line]}).")
-        self.reboot_required = True
-        self.msg(WARN, "Neustart des Raspberry Pi erforderlich (sudo reboot), damit SPI/UART aktiv werden.")
-        return True
 
     def setup_hat_config(self) -> bool:
         """ config.d/waveshare-lorawan-hat.yaml schreiben, True wenn geaendert """
@@ -501,31 +359,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
             raise ValueError(f"{name} {version} wird nicht unterstuetzt (nur Debian/Raspberry Pi OS 12 und 13)")
         return ('Raspbian_' if name.startswith('Raspbian') else 'Debian_') + version
 
-    def start_background(self, name: str, func) -> dict:
-        """ laengere Aktion im Hintergrund ausfuehren, danach alle Pruefungen erneut """
-        if self.busy:
-            return self.fail(f"{self.busy} laeuft bereits")
-        self.busy = name
-
-        def run():
-            try:
-                func()
-            except Exception as e:
-                self.msg(ERROR, f"{name} fehlgeschlagen: {e}")
-            finally:
-                self.busy = None
-                self.report_checks()
-        threading.Thread(target=run, daemon=True, name='lora_hat_background').start()
-        return self.success(f"{name} gestartet, Fortschritt unter Meldungen", ui_reload=True)
-
-    def run_step(self, text: str, cmd: list, timeout: int = 600, root: bool = True):
-        """ Schritt einer Installation mit Meldung ausfuehren, bei Fehler RuntimeError """
-        self.msg(OK, text + " ...")
-        code, out = self.run_cmd(cmd, root=root, timeout=timeout)
-        if code != 0:
-            raise RuntimeError(f"{text}: {out[-500:]}")
-        return out
-
     def install_meshtasticd_steps(self, channel: str = 'beta'):
         """ Paketquelle eintragen und meshtasticd per apt installieren, danach einrichten """
         fmt = dict(channel=channel, dist=self.apt_dist())
@@ -542,21 +375,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         self.setup_all()
         if self.bot and not self.reboot_required:
             self.auto_create_bot()
-
-    def install_python_module_steps(self):
-        """ Python-Modul meshtastic per pip installieren (ohne venv mit --user) """
-        cmd = [sys.executable, '-m', 'pip', 'install', 'meshtastic']
-        if sys.prefix == sys.base_prefix:
-            cmd.insert(4, '--user')
-        self.msg(OK, "Python-Modul meshtastic wird per pip installiert ...")
-        code, out = self.run_cmd(cmd, timeout=1800)
-        if code != 0 and 'externally-managed' in out:
-            self.msg(WARN, "System-Python ist extern verwaltet (PEP 668), Installation mit --break-system-packages.")
-            code, out = self.run_cmd(cmd + ['--break-system-packages'], timeout=1800)
-        if code != 0:
-            raise RuntimeError(out[-500:])
-        importlib.invalidate_caches()
-        self.msg(OK, "Python-Modul meshtastic installiert.")
 
     # ------------------------------------------------------------------
     # Meshtastic-API
@@ -635,9 +453,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
     # ------------------------------------------------------------------
     # MeshtasticBot
     # ------------------------------------------------------------------
-
-    def dispatcher(self):
-        return self.getParentClass(r.LazyDispatcher)
 
     def find_bot(self, d):
         """ vorhandener MeshtasticBot: unter bot_type konfiguriert oder bereits geladen """
@@ -784,7 +599,7 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
 
     @op("Python-Modul meshtastic per pip installieren, im Hintergrund", result={'success': 'bool', 'message': 'str'})
     def install_python_module(self):
-        return self.start_background("Installation meshtastic (pip)", self.install_python_module_steps)
+        return self.start_background("Installation meshtastic (pip)", lambda: self.pip_install('meshtastic'))
 
     @op("SPI- und UART-Zeilen in config.txt eintragen (danach Neustart)",
         result={'success': 'bool', 'message': 'str', 'reboot_required': 'bool'})
@@ -804,12 +619,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
         self.reboot_required = True
         self.msg(WARN, "Serielle Konsole abgeschaltet, UART aktiv. Neustart erforderlich.")
         return self.success("Serielle Konsole abgeschaltet, bitte neu starten", ui_reload=True)
-
-    @op("Raspberry Pi neu starten", result={'success': 'bool', 'message': 'str'})
-    def reboot(self):
-        self.msg(WARN, "Raspberry Pi wird neu gestartet.")
-        code, out = self.run_cmd(['systemctl', 'reboot'], root=True)
-        return self.success("Neustart ausgeloest") if code == 0 else self.fail(f"Neustart fehlgeschlagen: {out}")
 
     @op("Letzte Log-Zeilen von meshtasticd (journalctl)", result={'success': 'bool', 'message': 'str', 'log': 'str'})
     def journal(self, lines: int = 50):
@@ -851,18 +660,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
                                  hint="MeshtasticBot (host=localhost) als Runner anlegen, wenn der HAT bereit ist")),
         ]))
 
-    def action_button(self, op_name: str) -> str:
-        label, hint = self.ACTIONS.get(op_name, (op_name, op_name))
-        return self.action_btn(dict(type=self.type, op=op_name), label=label, hint=hint)
-
-    def remedy_html(self, check: dict) -> str:
-        """ Abhilfe-Spalte: Erklaerung und, falls moeglich, Button der behebenden Operation """
-        text = w.htmlentities(check['hint']) if check['level'] != OK else ''
-        action = check.get('action')
-        if action and not self.busy:
-            text += ' ' + self.action_button(action)
-        return text
-
     def part_settings(self, p: b.Page, params={}):
         self.nav(p, "Einstellungen")
         p.h2("Einstellungen des Knotens")
@@ -884,12 +681,6 @@ class WaveshareLoRaWanHat(r.BaseJobExecutor):
     def part_owner_form(self, p: b.Page, cur: dict):
         p.h3("Name")
         ms.owner_form(p, self, cur, 'hat_')
-    def part_messages(self, p: b.Page, params={}):
-        self.nav(p, "Meldungen")
-        p.h2("Meldungen")
-        for level, text in reversed(self.messages):
-            p.div(w.badge(level, LEVEL_KIND.get(level, 'default')) + ' ' + w.htmlentities(text))
-
     def part_config(self, p: b.Page, params={}):
         self.nav(p, "Konfiguration")
         p.h2(self.hat_config_path())
