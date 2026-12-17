@@ -11,6 +11,8 @@ LogFoundation: nimmt Log-Eintraege entgegen, haelt die letzten logmax im Speiche
         {"type": "log", "op": "entries", "category": "ssh-raspi5", "importance": "warning", "limit": 100}
         {"type": "log", "op": "source_start", "id": 0}
         {"type": "log", "op": "source_stop", "id": 0}
+        {"type": "log", "op": "source_add", "source_type": "cmd", "cmd": "journalctl -f"}   # nur zur Laufzeit
+        {"type": "log", "op": "source_remove", "id": 3}
 
     Args (z.B. nweb.yml), Schluessel 'logsources', Liste von Quellen:
         logsources:
@@ -27,6 +29,12 @@ LogFoundation: nimmt Log-Eintraege entgegen, haelt die letzten logmax im Speiche
             topic: logs/#
           - type: cmd
             cmd: journalctl -f                    # -> category cmd-journalctl
+          - type: event
+            runner: mesh                          # -> category event-mesh
+            event: on_message                     # optional, Liste moeglich; leer = alle definierten Events
+            key: text                             # optional, nur dieser Wert als Text
+
+    Ausfuehrliche Beschreibung: docs/LOGS.md (in der GUI unter "Konfiguration").
 
     Optional je Quelle: category (statt der automatischen), importance (fest statt aus dem Text erkannt),
     autostart: true (beim Laden starten). Sonst werden Quellen in der GUI gestartet und gestoppt.
@@ -36,6 +44,7 @@ LogFoundation: nimmt Log-Eintraege entgegen, haelt die letzten logmax im Speiche
 import collections
 import html
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -50,6 +59,20 @@ from nwebclient.runner import op
 
 
 IMPORTANCES = ['verbose', 'debug', 'info', 'warning', 'error', 'alert']
+
+# Felder des Formulars fuer Laufzeit-Quellen: (Name, Titel, Platzhalter, Tooltip)
+SOURCE_FIELDS = [
+    ('host', "Host", 'ssh/mqtt-Host', "ssh: SSH-Host, mqtt: Broker"),
+    ('file', "Datei", '/var/log/syslog', "ssh: Datei, der mit tail -F gefolgt wird"),
+    ('cmd', "Befehl", 'journalctl -f', "ssh/cmd: Befehl, dessen Ausgabe geloggt wird"),
+    ('topic', "Topic", 'logs/#', "mqtt: Topic"),
+    ('port', "Port", '1883', "mqtt: Port"),
+    ('runner', "Runner", 'mesh', "event: Runner, dessen Events geloggt werden"),
+    ('event', "Event", 'leer = alle', "event: Event-Namen, kommagetrennt"),
+    ('key', "Key", 'text', "event: nur dieser Wert als Text"),
+    ('category', "Kategorie", 'automatisch', "Feste Kategorie statt der automatischen"),
+    ('importance', "Stufe", 'leer = erkennen', "Feste Stufe statt aus dem Text erkannt"),
+]
 
 # Erkennung der importance aus dem Text, erste passende Regel gewinnt
 IMPORTANCE_PATTERNS = [
@@ -99,6 +122,8 @@ class LogSource:
         self.category = str(conf.get('category') or self.default_category())
         self.importance = normalize_importance(conf['importance'], None) if conf.get('importance') else None
         self.autostart = as_bool(conf.get('autostart', False))
+        self.owner = None  # LogFoundation, wird in LogFoundation.sources gesetzt
+        self.runtime = False  # True = zur Laufzeit hinzugefuegt (nicht in den Args gespeichert)
         self.running = False
         self.started = None
         self.error = ''
@@ -142,7 +167,8 @@ class LogSource:
 
     def to_dict(self):
         return {'id': self.id, 'type': self.kind, 'category': self.category, 'running': self.running,
-                'started': self.started, 'error': self.error, 'lines': self.lines, 'conf': self.conf}
+                'started': self.started, 'error': self.error, 'lines': self.lines, 'conf': self.conf,
+                'runtime': self.runtime}
 
 
 class ProcessLogSource(LogSource):
@@ -269,12 +295,74 @@ class MqttLogSource(LogSource):
             client.disconnect()
 
 
-SOURCE_TYPES = {'ssh': SshLogSource, 'cmd': CmdLogSource, 'mqtt': MqttLogSource}
+class EventLogSource(LogSource):
+    """ type: event, runner [event] [key]; Events eines anderen Runners werden zu Log-Eintraegen """
+
+    def __init__(self, sid, conf, sink):
+        super().__init__(sid, conf, sink)
+        self.attached = set()
+
+    def default_category(self):
+        return 'event-' + str(self.conf.get('runner', ''))
+
+    def resolve_runner(self):
+        name = str(self.conf.get('runner', '')).strip()
+        if not name:
+            raise ValueError("runner fehlt")
+        dispatcher = self.owner.getParentClass(r.LazyDispatcher) if self.owner is not None else None
+        if dispatcher is None:
+            raise ValueError("kein Dispatcher")
+        runner = dispatcher.get_runner(name)
+        if runner is None:
+            raise ValueError(f"Runner {name} nicht gefunden")
+        if runner is self.owner:
+            raise ValueError("Events des Log-Runners selbst sind nicht moeglich (Endlosschleife)")
+        return runner
+
+    def event_names(self, runner) -> list:
+        events = self.conf.get('event', self.conf.get('events'))
+        if isinstance(events, str):
+            events = [e.strip() for e in events.split(',') if e.strip()]
+        if not events:
+            events = [d['type'] for d in getattr(runner, 'event_defs', [])]
+        if not events:
+            raise ValueError(f"Runner {self.conf.get('runner')} definiert keine Events")
+        return list(events)
+
+    def do_start(self):
+        runner = self.resolve_runner()
+        for name in self.event_names(runner):
+            if name not in self.attached:
+                # Listener lassen sich nicht entfernen, gestoppt wird ueber self.running
+                runner.add_event_listener(name, self.listener(name))
+                self.attached.add(name)
+
+    def listener(self, name):
+        def on_event(data):
+            if self.running:
+                self.on_event(name, data)
+        return on_event
+
+    def on_event(self, name, data: dict):
+        key = self.conf.get('key')
+        if key:
+            text = f"{name}: {data.get(key, '')}"
+        else:
+            values = {k: v for k, v in data.items() if k != 'type'}
+            text = f"{name} {json.dumps(values, default=str, ensure_ascii=False)}"
+        importance = self.importance or (normalize_importance(data['importance'], None) if data.get('importance')
+                                         else None)
+        self.lines += 1
+        self.sink(text, self.category, importance)
+
+
+SOURCE_TYPES = {'ssh': SshLogSource, 'cmd': CmdLogSource, 'mqtt': MqttLogSource, 'event': EventLogSource}
+DOCS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'docs', 'LOGS.md')
 
 
 class LogFoundation(r.BaseJobExecutor):
     """
-      Nimmt Log-Eintraege entgegen (op=log oder aus Quellen im Arg logsources: ssh, mqtt, cmd), haelt die letzten
+      Nimmt Log-Eintraege entgegen (op=log oder aus Quellen im Arg logsources: ssh, mqtt, cmd, event), haelt die letzten
       logmax im Speicher und stellt sie dar. Events on_info, on_error und on_alert.
     """
 
@@ -357,9 +445,24 @@ class LogFoundation(r.BaseJobExecutor):
                 if kind not in SOURCE_TYPES:
                     self.error(f"Logquelle ungueltig: {conf!r}")
                     continue
-                res.append(SOURCE_TYPES[kind](i, conf, self.add))
+                src = SOURCE_TYPES[kind](i, conf, self.add)
+                src.owner = self
+                res.append(src)
             self._sources = res
         return self._sources
+
+    def add_source(self, conf: dict) -> LogSource:
+        """ Quelle zur Laufzeit hinzufuegen (nicht gespeichert) """
+        kind = str(conf.get('type', '')).strip().lower()
+        if kind not in SOURCE_TYPES:
+            raise ValueError(f"type ungueltig, erlaubt: {', '.join(SOURCE_TYPES)}")
+        sources = self.sources()
+        sid = max([s.id for s in sources], default=-1) + 1
+        src = SOURCE_TYPES[kind](sid, conf, self.add)
+        src.owner = self
+        src.runtime = True
+        sources.append(src)
+        return src
 
     def source(self, sid) -> LogSource:
         for src in self.sources():
@@ -417,6 +520,36 @@ class LogFoundation(r.BaseJobExecutor):
         except KeyError as e:
             return self.fail(e.args[0])
 
+    @op("Logquelle zur Laufzeit hinzufuegen (nicht gespeichert), Felder wie im Arg logsources; start = sofort starten",
+        success={'source': 'dict'}, name='source_add')
+    def source_add_op(self, source_type: str = '', host: str = '', file: str = '', cmd: str = '', topic: str = '',
+                      port: str = '', runner: str = '', event: str = '', key: str = '', category: str = '',
+                      importance: str = '', start: bool = True):
+        values = dict(host=host, file=file, cmd=cmd, topic=topic, port=port, runner=runner, event=event, key=key,
+                      category=category, importance=importance)
+        conf = {'type': source_type, **{k: str(v).strip() for k, v in values.items() if str(v or '').strip()}}
+        try:
+            src = self.add_source(conf)
+        except ValueError as e:
+            return self.fail(str(e))
+        self.add(f"Logquelle {src.category} hinzugefuegt", 'log', 'info')
+        if as_bool(start):
+            return self.start_source(src)
+        return self.success(f"{src.category} hinzugefuegt", source=src.to_dict(), ui_reload=True)
+
+    @op("Zur Laufzeit hinzugefuegte Logquelle stoppen und entfernen", name='source_remove')
+    def source_remove_op(self, id: str = ''):
+        try:
+            src = self.source(id)
+        except KeyError as e:
+            return self.fail(e.args[0])
+        if not src.runtime:
+            return self.fail("Nur zur Laufzeit hinzugefuegte Quellen koennen entfernt werden")
+        src.stop()
+        self.sources().remove(src)
+        self.add(f"Logquelle {src.category} entfernt", 'log', 'info')
+        return self.success(f"{src.category} entfernt", ui_reload=True)
+
     @op("Logquelle stoppen", success={'source': 'dict'}, name='source_stop')
     def source_stop_op(self, id: str = ''):
         try:
@@ -436,6 +569,7 @@ class LogFoundation(r.BaseJobExecutor):
 
     def part_index(self, p: base.Page, params={}):
         self.part_sources(p)
+        self.part_source_add(p)
         with p.section(h="Log"):
             p.div(self.btn("Leeren", 'clear', "Alle Einträge im Speicher löschen") + ' ' +
                   w.a("Neu laden", self.link(self.part_index), hint="Seite mit den neuesten Einträgen neu laden"))
@@ -460,18 +594,48 @@ class LogFoundation(r.BaseJobExecutor):
     def part_sources(self, p: base.Page):
         with p.section(h="Logquellen"):
             sources = self.sources()
+            docs = w.a("Konfiguration", self.link(self.part_docs), hint="Beschreibung der Logquellen und ihrer Konfiguration")
             if not sources:
-                p(w.alert_info(f"Keine Logquellen, im Arg '{self.ARG_KEY}' eintragen (type: ssh | mqtt | cmd)."))
+                p(w.alert_info(f"Keine Logquellen, im Arg '{self.ARG_KEY}' eintragen "
+                               f"(type: {' | '.join(SOURCE_TYPES)}). Siehe {docs}."))
                 return
             col = w.Grid.col
             p.grid([s for s in sources], [
                 col('category', "Kategorie", value=lambda s: s.category),
-                col('type', "Typ", value=lambda s: s.kind),
+                col('type', "Typ", value=lambda s: s.kind + (' (Laufzeit)' if s.runtime else '')),
                 col('conf', "Konfiguration", value=lambda s: s.description()),
                 col('state', "Status", html=True, value=self.col_state, sortable=False),
                 col('lines', "Zeilen", value=lambda s: s.lines),
                 col('actions', '', html=True, sortable=False, value=self.col_source_actions),
             ])
+            p.div(docs)
+
+    def part_docs(self, p: base.Page, params={}):
+        """ Konfiguration der Logquellen aus docs/LOGS.md (ohne die Datei: Modul-Doku) """
+        p.div(w.a("Zurück", self.link(self.part_index), hint="Zurück zur Log-Übersicht"))
+        if os.path.isfile(DOCS_FILE):
+            with open(DOCS_FILE, encoding='utf-8') as f:
+                p.markdown(f.read())
+        else:
+            p.pre(__doc__, escape=True)
+
+    def part_source_add(self, p: base.Page):
+        with p.section(h="Logquelle hinzufügen (nur zur Laufzeit)"):
+            p.form_input('src_type', "Typ", id='src_type', placeholder=' | '.join(SOURCE_TYPES),
+                         suggestions=list(SOURCE_TYPES), hint="Art der Quelle")
+            fields = {}
+            for name, title, placeholder, hint in SOURCE_FIELDS:
+                extra = {'suggestions': IMPORTANCES} if name == 'importance' else {}
+                p.form_input('src_' + name, title, id='src_' + name, placeholder=placeholder, hint=hint, **extra)
+                fields[name] = '#src_' + name
+            p(self.source_add_btn("Hinzufügen und starten", fields, True,
+                                  "Quelle hinzufügen und sofort starten (wird nicht gespeichert)") + ' ' +
+              self.source_add_btn("Nur hinzufügen", fields, False, "Quelle hinzufügen, ohne sie zu starten"))
+
+    def source_add_btn(self, title, fields, start, hint):
+        # Key 'type' ist der Job-Typ, der Quellen-Typ wird daher als source_type uebergeben
+        data = dict(type=self.type, op='source_add', source_type='#src_type', start=start, **fields)
+        return self.action_btn_parametric(title, data, hint=hint)
 
     def col_state(self, src: LogSource):
         if src.running:
@@ -480,8 +644,13 @@ class LogFoundation(r.BaseJobExecutor):
 
     def col_source_actions(self, src: LogSource):
         if src.running:
-            return self.btn("Stoppen", 'source_stop', f"Logquelle {src.category} stoppen", id=src.id)
-        return self.btn("Aktivieren", 'source_start', f"Logquelle {src.category} starten", id=src.id)
+            res = self.btn("Stoppen", 'source_stop', f"Logquelle {src.category} stoppen", id=src.id)
+        else:
+            res = self.btn("Aktivieren", 'source_start', f"Logquelle {src.category} starten", id=src.id)
+        if src.runtime:
+            res += ' ' + self.btn("Entfernen", 'source_remove', f"Logquelle {src.category} stoppen und entfernen",
+                                  id=src.id)
+        return res
 
     def grid_cols(self):
         col = w.Grid.col
