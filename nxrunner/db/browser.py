@@ -181,10 +181,13 @@ class DbBrowser(r.BaseJobExecutor):
       Zeigt DB-Objekte und Tabellen (Struktur und Daten), fuehrt SQL aus, bearbeitet Datensaetze.
       :param connection: DB-API-2.0-Connection, Connection-String (siehe connect) oder ':nweb:' fuer die
                          nweb-Persistence des Root-Runners (wird erst beim ersten Zugriff aufgeloest)
+      :param graph: Typ des DbGraph-Runners im Dispatcher (Link "Graph" je Datensatz, falls vorhanden)
     """
 
-    def __init__(self, connection=None, type='dbbrowser', args: u.Args = None, page_size: int = 100):
+    def __init__(self, connection=None, type='dbbrowser', args: u.Args = None, page_size: int = 100,
+                 graph: str = 'dbgraph'):
         super().__init__(type)
+        self.graph_type = graph  # DbGraph-Runner im Dispatcher fuer den Link "Graph" je Datensatz
         if connection is None:
             connection = (args or u.Args()).get('db_url', ':memory:')
         self.connection_str = connection if isinstance(connection, str) else None
@@ -211,11 +214,27 @@ class DbBrowser(r.BaseJobExecutor):
         return self._dialect
 
     def nweb_connection(self):
-        """ DB-API-Verbindung der nweb-Persistence des Root-Runners """
-        conn = dbapi_connection(root_nweb(self))
+        """ DB-API-Verbindung der nweb-Persistence des Root-Runners, schaltet dort extended_row ein """
+        nw = root_nweb(self)
+        conn = dbapi_connection(nw)
         if conn is None:
             raise RuntimeError('nweb-Persistence nicht verfuegbar (Arg DB setzen)')
+        self.enable_extended_row(nw)
         return conn
+
+    @staticmethod
+    def enable_extended_row(nw):
+        """
+          nweb.DB.extended_row = True: Rows aus select() kennen ihre DB (row.db), z.B. fuer DbGraph.row_link.
+          Gilt fuer nw und verschachtelte DB-Objekte (NWeb(cfg, DB(...)) haelt die DB in connection).
+        """
+        obj = nw
+        for _ in range(5):  # Schutz gegen zyklische Verweise
+            if obj is None:
+                break
+            if hasattr(obj, 'extended_row'):
+                obj.extended_row = True
+            obj = getattr(obj, 'connection', None)
 
     def query(self, sql: str, params=None, limit: int = None):
         """ :return: (columns, rows, rowcount), columns ist leer bei Anweisungen ohne Ergebnis """
@@ -641,7 +660,21 @@ class DbBrowser(r.BaseJobExecutor):
         job = json.dumps(dict(type=self.type, op='delete_row', table=table, key=key))
         delete = w.button_js("Delete", f'if (confirm("Datensatz loeschen?")) exec_job({job});',
                              hint="Datensatz loeschen (mit Rueckfrage)")
+        graph = self.graph_runner()
+        if graph is not None:
+            delete += ' ' + w.a("Graph", graph.dispatcher_link(graph.page_graph, table=table, key=key),
+                                hint="Datensatz im DbGraph oeffnen und ueber Fremdschluessel aufklappen")
         return edit + ' ' + delete
+
+    def graph_runner(self):
+        """ DbGraph aus dem Dispatcher (Typ graph_type), der diesen Browser nutzt, sonst None """
+        from nxrunner.db.graph import DbGraph
+        d = self.getParentClass(r.LazyDispatcher)
+        try:
+            runner = d.get_runner(self.graph_type) if d is not None and self.graph_type else None
+        except Exception:
+            return None
+        return runner if isinstance(runner, DbGraph) and runner.browser() is self else None
 
     def load_record(self, table: str, key: dict, structure: list) -> dict:
         self.check_columns(table, list(key.keys()), allow_rowid=True)

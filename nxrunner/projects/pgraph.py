@@ -4,7 +4,8 @@ ProjectGraph: aufklappbarer Graph ueber die Projekte aus nweb.json:repos
     Config (runners):
         pgraph: nxrunner.projects:ProjectGraph
 
-Seite pgraph (?type=pgraph&pgraph=pgraph, optional &project=<name>) zeigt einen Graph ueber das ganze Browserfenster:
+Seite graph (?type=pgraph&pgraph=graph, optional &project=<name>, alt: &pgraph=pgraph) zeigt einen Graph ueber das
+ganze Browserfenster (nxrunner.graph.BaseGraph, Verhalten in resources/graph.js):
 
     Projekt  -> Doku (README, docs/*.md) und Python-Packages
     Package  -> direkte Unterpackages und Module (dazu Klassen/Funktionen der __init__.py)
@@ -14,28 +15,27 @@ Seite pgraph (?type=pgraph&pgraph=pgraph, optional &project=<name>) zeigt einen 
 
 Ein Klick klappt einen Knoten auf bzw. zu, Rechtsklick oeffnet ein Menue (u.a. Knoten aus der Ansicht
 entfernen, nur einen Zweig behalten, fixieren). Quellcode mit Syntax-Highlighting (highlight.js), Markdown
-gerendert (marked). Hell/Dunkel folgt dem System bzw. Dark Reader (resources/pgraph.js, pgraph.css). Linien zwischen offenen Knoten zeigen:
+gerendert (marked). Hell/Dunkel folgt dem System bzw. Dark Reader (resources/graph.js, graph.css). Linien zwischen offenen Knoten zeigen:
     gestrichelt orange: Abhaengigkeiten (pyproject.toml, requirements.txt, nweb.ini depends, imports der Packages)
     blau:               Aufrufe (self.methode(), funktion(), Klasse()) aus dem AST
     gruen:              Basisklassen
 
-Die Kinder eines Knotens liefert die Seite pgraph_data (&node=<id>) als JSON.
+Die Kinder eines Knotens liefert die Seite graph_data (&node=<id>) als JSON.
 """
 import ast
 import builtins
 import functools
-import json
 import os
 import posixpath
 import re
 import sys
 import urllib.parse
 
-from nwebclient import runner as r
 from nwebclient import base
 from nwebclient import util as u
 from nwebclient import web as w
 
+from nxrunner.graph import BaseGraph, VIS_NETWORK, HIGHLIGHT_JS, MARKED_JS
 from nxrunner.projects import pgraph_refs as refs
 
 
@@ -44,16 +44,6 @@ MAX_DOCS = 40
 DOC_EXTENSIONS = ('.md', '.rst', '.txt')
 MAX_SOURCE_LINES = 120
 MAX_DOC_LINES = 250
-VIS_NETWORK = 'https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js'
-HIGHLIGHT_JS = 'https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js'
-MARKED_JS = 'https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js'
-
-
-def resource(name: str) -> str:
-    """ Datei aus nxrunner/resources (pgraph.js, pgraph.css) """
-    from importlib import resources
-    return resources.files('nxrunner').joinpath('resources').joinpath(name).read_text(encoding='utf-8')
-
 
 BUILTINS = set(dir(builtins))
 STDLIB = set(getattr(sys, 'stdlib_module_names', ())) | {'__future__'}
@@ -255,10 +245,58 @@ def md_link_targets(text: str, rel: str, root: str) -> list:
     return sorted(res)
 
 
-class ProjectGraph(r.BaseJobExecutor):
+class ProjectGraph(BaseGraph):
     """
     Aufklappbarer Graph ueber Projekte, Packages, Klassen und Methoden (AST) mit Abhaengigkeiten und Aufrufen.
     """
+
+    TITLE = "Project Graph"
+    SCRIPTS = (VIS_NETWORK, HIGHLIGHT_JS, MARKED_JS)
+    THEMES = {
+        'light': {'tree': '#bbbbbb', 'src_bg': '#ffffff', 'src_border': '#c8ccd2',
+                  'edge': {'dep': '#c97516', 'call': '#2f6fd8', 'inherit': '#1e8c4c', 'ext': '#a21caf',
+                           'mention': '#0e7490', 'link': '#475569'},
+                  'node': {'project': ['#1f4e79', '#10283f', '#ffffff'], 'package': ['#f4d58d', '#b58d2a', '#222222'],
+                           'module': ['#fbeccb', '#d4a64a', '#222222'], 'doc': ['#e7e7e7', '#999999', '#222222'],
+                           'class': ['#c9e7c9', '#22a35a', '#1d2b1f'], 'method': ['#dbe8fb', '#3b82f6', '#1b2a44'],
+                           'function': ['#e9ddfb', '#8b5cf6', '#2c2244']}},
+        'dark': {'tree': '#555b66', 'src_bg': '#1d2027', 'src_border': '#3d434e',
+                 'edge': {'dep': '#f0a050', 'call': '#6aa6ff', 'inherit': '#4fd08a', 'ext': '#e879f9',
+                          'mention': '#22d3ee', 'link': '#cbd5e1'},
+                 'node': {'project': ['#2f6aa3', '#9cc3ea', '#ffffff'], 'package': ['#5a4a1c', '#d4a64a', '#f4e3b5'],
+                          'module': ['#3d3420', '#b58d2a', '#f0e0bb'], 'doc': ['#33363d', '#777d88', '#dde1e6'],
+                          'class': ['#1f4a2f', '#3fbf73', '#d2f2dc'], 'method': ['#1f3354', '#5b9bf8', '#dbe8fb'],
+                          'function': ['#33264f', '#a37cf7', '#e9ddfb']}}}
+    DEFAULT_KIND = 'doc'
+    SHAPES = {'project': ['box', 18], 'package': ['box', 14], 'module': ['box', 13], 'doc': ['box', 12],
+              'class': ['box', 14], 'method': ['ellipse', 12], 'function': ['ellipse', 12]}
+    EDGE_STYLES = {
+        'dep': {'dashes': True, 'width': 1.5, 'smooth': {'type': 'curvedCW', 'roundness': 0.15}},
+        'call': {'width': 1.5, 'smooth': {'type': 'curvedCW', 'roundness': 0.2}},
+        'inherit': {'width': 2, 'smooth': {'type': 'curvedCCW', 'roundness': 0.2}},
+        'ext': {'dashes': [2, 5], 'width': 1.5, 'smooth': {'type': 'curvedCCW', 'roundness': 0.1}},
+        'mention': {'dashes': [8, 4, 2, 4], 'width': 1.2, 'smooth': {'type': 'curvedCW', 'roundness': 0.1}},
+        'link': {'width': 1.8, 'smooth': {'type': 'curvedCW', 'roundness': 0.25}}}
+    EDGE_TEXT = {'dep': 'importiert / hängt ab von', 'call': 'ruft auf', 'inherit': 'erbt von', 'ext': 'verwendet',
+                 'mention': 'erwähnt', 'link': 'verlinkt auf'}
+    EDGE_KINDS = {'class': 'inherit', 'method': 'call', 'function': 'call', 'doc': 'mention', '*': 'dep'}
+    LEGEND = (('dep', '- - Abhängigkeit'), ('call', '→ Aufruf'), ('inherit', '→ Basisklasse'),
+              ('ext', '··· verwendet'), ('mention', '-·- erwähnt (Doku)'), ('link', '→ Link (Doku)'))
+    ROOTS_LABEL = "Projekte zurückholen"
+    CODE_KINDS = ['function', 'method', 'class', 'module', 'package']
+    ACTIONS = (
+        {'mode': 'direct', 'label': "Direkte Verbindungen anzeigen", 'sets_ext': ['function', 'method', 'class'],
+         'hint': "Alle Verweise dieses Knotens (Abhängigkeiten, Imports, Aufrufe, Verwendungen, Erwähnungen) samt Pfad "
+                 "wieder einblenden, auch wenn sie ausgeblendet waren",
+         'empty': "Keine Verweise auf bekannte Projekte gefunden."},
+        {'mode': 'ext', 'kinds': CODE_KINDS, 'label': "Erweiterte Verbindungen anzeigen",
+         'label_on': "Erweiterte Verbindungen ausblenden",
+         'hint': "Linien zu den verwendeten Elementen (Typannotationen, Modul-Attribute, Methoden der Parametertypen), "
+                 "jeweils zum spezifischsten offenen Knoten"},
+        {'mode': 'trace', 'kinds': CODE_KINDS, 'label': "Erweiterte Verbindungen ermitteln", 'sets_ext': True,
+         'hint': "Verwendete Elemente aus anderen Paketen suchen und nur die Pfade dorthin einblenden "
+                 "(Projekt → Package → Modul → Klasse → Methode)",
+         'empty': "Keine Elemente aus anderen Paketen gefunden."})
 
     def __init__(self, type='pgraph', args: u.Args = None):
         super().__init__(type)
@@ -306,7 +344,7 @@ class ProjectGraph(r.BaseJobExecutor):
         p.h1("Project Graph")
         p.div("Graph ueber die Projekte aus nweb.json:repos. Knoten per Klick auf- und zuklappen: "
               "Projekt → Doku/Packages → Module → Klassen → Methoden → Quellcode.")
-        p.ul([w.a("Alle Projekte", self.dispatcher_link(self.page_pgraph), hint="Graph mit allen Projekten oeffnen")])
+        p.ul([w.a("Alle Projekte", self.dispatcher_link(self.page_graph), hint="Graph mit allen Projekten oeffnen")])
         with p.section(h="Projekte"):
             self.part_project_select(p)
         self.part_analyse_form(p)
@@ -322,13 +360,13 @@ class ProjectGraph(r.BaseJobExecutor):
             box = w.tag('input', '', type='checkbox', name=w.s('sel_' + name), value='1',
                         title=w.s(f"{name} fuer den Graph auswaehlen"))
             rows.append(w.tag('label', box, title=w.s(path)) + ' ' +
-                        w.a(w.s(name), self.dispatcher_link(self.page_pgraph, project=name),
+                        w.a(w.s(name), self.dispatcher_link(self.page_graph, project=name),
                             hint=f"Graph nur mit {name} starten ({path})"))
         check = "this.form.querySelectorAll('input[type=checkbox]').forEach(function (c) { c.checked = %s; });"
         buttons = (w.tag('button', "Graph mit Auswahl", type='submit', title="Graph mit den angehakten Projekten oeffnen") +
                    ' ' + self.tool_btn("Alle", check % 'true', "Alle Projekte anhaken") +
                    self.tool_btn("Keine", check % 'false', "Alle Haken entfernen"))
-        fields = (w.hidden('type', self.type) + w.hidden(self.type, 'pgraph') +
+        fields = (w.hidden('type', self.type) + w.hidden(self.type, 'graph') +
                   w.ul(rows) + w.div(buttons))
         p(w.tag('form', fields, method='get', action=self.page_route()))
 
@@ -343,27 +381,17 @@ class ProjectGraph(r.BaseJobExecutor):
         """ Abschnitt Analyse Project: beliebiges Verzeichnis eingeben und den Graph dafuer oeffnen """
         with p.section(h="Analyse Project"):
             p.div("Beliebiges Verzeichnis analysieren, z.B. ein Projekt, das nicht in nweb.json:repos steht.")
-            fields = (w.hidden('type', self.type) + w.hidden(self.type, 'pgraph') +
+            fields = (w.hidden('type', self.type) + w.hidden(self.type, 'graph') +
                       w.input('path', type='text', size='60', required='required', placeholder='D:/dev/projekt',
                               title="Pfad zum Projektverzeichnis (mit pyproject.toml, Packages oder docs/)") + ' ' +
                       w.tag('button', "Analysieren", type='submit', title="Graph fuer dieses Verzeichnis oeffnen"))
             p(w.tag('form', fields, method='get', action=self.page_route()))
 
-    def page_pgraph_error(self, message: str):
-        p = base.Page(owner=self)
-        p.h1("Project Graph")
-        p(w.alert_error(message, escape=True))
-        p.div(w.a("Zurück", self.dispatcher_link('index'), hint="Zurueck zur Projektliste"))
-        return p.nxui()
-
-    def page_pgraph(self, params={}):
-        p = base.Page(owner=self)
+    def start(self, params: dict):
+        """ Startknoten: ein Projekt (project), eingegebenes Verzeichnis (path), Auswahl oder alle Projekte """
         name = params.get('project', '')
         if params.get('path', '').strip():
-            try:
-                name = self.add_adhoc(params['path'])
-            except ValueError as e:
-                return self.page_pgraph_error(str(e))
+            name = self.add_adhoc(params['path'])
         selected = self.selected_projects(params)
         if name in self.repos():
             names = [name]
@@ -371,64 +399,42 @@ class ProjectGraph(r.BaseJobExecutor):
             names, name = selected, ', '.join(selected)
         else:
             names = list(self.repos().keys())
-        nodes = [self.project_node(n) for n in names]
-        p(w.tag('style', resource('pgraph.css')))  # nicht p.style: beginnt mit /* und gilt dort als URL
-        for js in (VIS_NETWORK, HIGHLIGHT_JS, MARKED_JS):
-            p.script(js)
-        p(self.toolbar(name))
-        p('<div id="pgraph-wrap"><div id="pgraph"></div><div id="pgraph-overlays"></div></div>')
-        p(w.tag('script', 'var PGRAPH = ' + json.dumps({
-            'nodes': nodes, 'data_url': self.dispatcher_link('pgraph_data')}).replace('</', '<\\/') + ';'))
-        p(w.tag('script', resource('pgraph.js')))
-        return p.nxui()
+        return self.TITLE + (': ' + name if name else ''), [self.project_node(n) for n in names]
 
-    def toolbar(self, project: str) -> str:
-        title = "Project Graph" + (': ' + w.s(project) if project else '')
-        return w.div(
-            f'<b>{title}</b> ' +
-            w.a("Liste", self.dispatcher_link("index"), hint="Zurueck zur Projektliste") + ' ' +
-            self.tool_btn("Freeze", 'pgraphFreeze();', "Bewegung des Graphen anhalten", id='pgraph-freeze') +
-            self.tool_btn("Alles zu", 'pgraphCollapseAll();', "Alle aufgeklappten Knoten schliessen") +
-            self.tool_btn("Einpassen", 'pgraphFit();', "Graph an das Fenster anpassen") +
-            '<div class="pgraph-legend">Klick: auf-/zuklappen · Rechtsklick: Menü · '
-            '<span class="pg-leg-dep">- - Abhängigkeit</span> · '
-            '<span class="pg-leg-call">→ Aufruf</span> · '
-            '<span class="pg-leg-inherit">→ Basisklasse</span> · '
-            '<span class="pg-leg-ext">··· verwendet</span> · '
-            '<span class="pg-leg-mention">-·- erwähnt (Doku)</span> · '
-            '<span class="pg-leg-link">→ Link (Doku)</span></div>', id='pgraph-toolbar')
-
-    @staticmethod
-    def tool_btn(label: str, js: str, hint: str, **kw) -> str:
-        """ Button ohne das 'Processing...' von w.button_js, die Aktionen im Graph wirken sofort """
-        return w.tag('button', label, type='button', title=w.s(hint), onclick=w.s(js), **kw) + ' '
+    def page_pgraph(self, params={}):
+        """ alte Adresse ?pgraph=pgraph """
+        return self.page_graph(params)
 
     def page_pgraph_data(self, params={}):
+        """ alte Adresse ?pgraph=pgraph_data """
+        return self.page_graph_data(params)
+
+    def toolbar_links(self) -> str:
+        return w.a("Liste", self.dispatcher_link("index"), hint="Zurueck zur Projektliste")
+
+    def data_modes(self) -> dict:
         """
-        Kinder eines Knotens als JSON: {"success": true, "nodes": [...]}
-        mit ext=1 die erweiterten Verbindungen: {"success": true, "refs": [[key, ...], ...], "names": [...]}
-        mit trace=1 zusaetzlich die Pfade zu den Elementen aus anderen Paketen: "paths": [{"name", "nodes": [...]}]
-        mit direct=1 die Pfade zu allen direkten Verweisen des Knotens (auch eigenes Paket, Projekte, Doku)
+        direct=1: Pfade zu allen direkten Verweise des Knotens (auch eigenes Paket, Projekte, Doku)
+        trace=1:  erweiterte Verbindungen und die Pfade zu den Elementen aus anderen Paketen
+        ext=1:    die erweiterten Verbindungen: {"refs": [[key, ...], ...], "names": [...]}
         """
-        try:
-            node = params.get('node', '')
-            flag = lambda key: params.get(key, '') not in ('', '0')
-            if flag('direct'):
-                names = self.direct_names(node)
-                paths = self.trace_paths(node, names, other_only=False)
-                if node.startswith('d|'):
-                    paths += self.doc_link_paths(node)
-                return json.dumps({'success': True, 'names': names, 'refs': [dotted_refs(n) for n in names],
-                                   'paths': paths})
-            if flag('ext') or flag('trace'):
-                names = self.extended_refs(node)
-                res = {'success': True, 'names': names, 'refs': [dotted_refs(n) for n in names]}
-                if flag('trace'):
-                    res['paths'] = self.trace_paths(node, names)
-                return json.dumps(res)
-            return json.dumps({'success': True, 'nodes': self.expand(node)})
-        except Exception as e:
-            return json.dumps({'success': False, 'message': f'{type(e).__name__}: {e}', 'nodes': [], 'refs': []})
+        return {'direct': self.data_direct, 'trace': self.data_trace, 'ext': self.data_ext}
+
+    def data_direct(self, node: str) -> dict:
+        names = self.direct_names(node)
+        paths = self.trace_paths(node, names, other_only=False)
+        if node.startswith('d|'):
+            paths += self.doc_link_paths(node)
+        return {'names': names, 'refs': [dotted_refs(n) for n in names], 'paths': paths}
+
+    def data_ext(self, node: str) -> dict:
+        names = self.extended_refs(node)
+        return {'names': names, 'refs': [dotted_refs(n) for n in names]}
+
+    def data_trace(self, node: str) -> dict:
+        res = self.data_ext(node)
+        res['paths'] = self.trace_paths(node, res['names'])
+        return res
 
     def direct_names(self, node_id: str) -> list:
         """ voll qualifizierte Namen aller Verweise eines Knotens (Abhaengigkeiten, Imports, Verwendungen, Erwaehnungen) """
@@ -545,13 +551,9 @@ class ProjectGraph(r.BaseJobExecutor):
                 return 'redirect', path
         return []
 
-    def expand(self, node_id: str) -> list:
-        kind, _, rest = node_id.partition('|')
-        handler = {'p': self.expand_project, 'k': self.expand_package, 'm': self.expand_module, 'c': self.expand_class,
-                   'f': self.expand_function, 'd': self.expand_doc}.get(kind)
-        if handler is None:
-            raise ValueError(f"Knoten kann nicht aufgeklappt werden: {node_id}")
-        return handler(*rest.split('|'))
+    def expand_handlers(self) -> dict:
+        return {'p': self.expand_project, 'k': self.expand_package, 'm': self.expand_module, 'c': self.expand_class,
+                'f': self.expand_function, 'd': self.expand_doc}
 
     # ---------------------------------------------------------------- Knoten
 

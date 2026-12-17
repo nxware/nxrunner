@@ -1,0 +1,83 @@
+/* Graph (nxrunner.graph.BaseGraph, resources/graph.js), Theme per Klasse g-dark auf <html> */
+:root {
+  --g-bg: #fafafa; --g-panel: rgba(255, 255, 255, 0.92); --g-border: #ccc; --g-text: #222;
+  --g-src-bg: #ffffff; --g-src-border: #c8ccd2; --g-src-head: #eef1f4; --g-muted: #6e7781; --g-link: #2f6fd8;
+  --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-comment: #6e7781; --hl-number: #0550ae;
+  --hl-title: #8250df; --hl-builtin: #953800; --hl-meta: #116329; --hl-attr: #0550ae;
+}
+html.g-dark {
+  --g-bg: #16181d; --g-panel: rgba(30, 33, 40, 0.94); --g-border: #444a55; --g-text: #dde1e6;
+  --g-src-bg: #1d2027; --g-src-border: #3d434e; --g-src-head: #262a33; --g-muted: #8b949e; --g-link: #6aa6ff;
+  --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-comment: #8b949e; --hl-number: #79c0ff;
+  --hl-title: #d2a8ff; --hl-builtin: #ffa657; --hl-meta: #7ee787; --hl-attr: #79c0ff;
+}
+#graph-wrap { position: fixed; inset: 0; z-index: 1000; background: var(--g-bg); }
+#graph { position: absolute; inset: 0; }
+#graph-overlays { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+#graph-toolbar { position: fixed; top: 8px; left: 8px; z-index: 1001; background: var(--g-panel);
+  border: 1px solid var(--g-border); border-radius: 6px; padding: 6px 10px; font: 13px sans-serif;
+  color: var(--g-text); }
+#graph-toolbar a { color: var(--g-link); }
+#graph-toolbar button { margin: 0 0 0 4px; padding: 2px 8px; font: 12px sans-serif; width: auto; height: auto; }
+.graph-legend { font-size: 12px; margin-top: 4px; color: var(--g-muted); }
+html.g-dark div.vis-tooltip { background: var(--g-panel); color: var(--g-text); border-color: var(--g-border); }
+
+/* Quellcode-/Doku-Knoten: HTML ueber dem Platzhalter-Knoten des Canvas */
+.g-src { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: var(--g-src-bg);
+  color: var(--g-text); border: 1px solid var(--g-src-border); border-radius: 6px; overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18); font-size: 12px; }
+/* Inhalt scrollbar und markierbar, Kopfzeile laesst Maus-Events zum Canvas durch (Knoten ziehen) */
+.g-src-body { pointer-events: auto; max-height: 560px; overflow: auto; }
+.g-src-close { pointer-events: auto; float: right; margin: -2px -4px 0 8px; padding: 0 5px; border: 0;
+  background: none; color: var(--g-muted); font: 13px/1.2 sans-serif; cursor: pointer; border-radius: 3px; }
+.g-src-close:hover { background: var(--g-src-border); color: var(--g-text); }
+.g-src-head { background: var(--g-src-head); color: var(--g-muted); padding: 3px 8px; font: 11px sans-serif;
+  border-bottom: 1px solid var(--g-src-border); white-space: nowrap; }
+.g-src pre { margin: 0; padding: 8px 10px; font: 12px/1.4 Consolas, 'DejaVu Sans Mono', monospace;
+  white-space: pre; background: transparent; color: var(--g-text); }
+.g-src code { background: transparent; color: inherit; padding: 0; }
+.g-md { width: 640px; padding: 4px 14px 10px; font: 13px/1.5 sans-serif; }
+.g-md h1, .g-md h2, .g-md h3 { margin: 0.7em 0 0.3em; line-height: 1.25; color: var(--g-text); }
+.g-md h1 { font-size: 1.5em; } .g-md h2 { font-size: 1.25em; } .g-md h3 { font-size: 1.1em; }
+.g-md a { color: var(--g-link); }
+.g-md code { background: var(--g-src-head); padding: 0 3px; border-radius: 3px; font-size: 0.92em;
+  font-family: Consolas, 'DejaVu Sans Mono', monospace; }
+.g-md pre { background: var(--g-src-head); border-radius: 4px; padding: 6px 8px; white-space: pre-wrap; }
+.g-md pre code { padding: 0; }
+.g-md table { border-collapse: collapse; margin: 0.5em 0; }
+.g-md th, .g-md td { border: 1px solid var(--g-src-border); padding: 2px 6px; text-align: left; }
+.g-md blockquote { margin: 0.5em 0; padding-left: 10px; border-left: 3px solid var(--g-src-border);
+  color: var(--g-muted); }
+
+/* highlight.js-Tokens, Farben aus dem Theme */
+.hljs-keyword, .hljs-selector-tag, .hljs-type { color: var(--hl-keyword); }
+.hljs-string, .hljs-regexp, .hljs-symbol { color: var(--hl-string); }
+.hljs-comment, .hljs-quote { color: var(--hl-comment); font-style: italic; }
+.hljs-number, .hljs-literal, .hljs-variable { color: var(--hl-number); }
+.hljs-title, .hljs-section { color: var(--hl-title); }
+.hljs-built_in { color: var(--hl-builtin); }
+.hljs-meta, .hljs-meta .hljs-keyword { color: var(--hl-meta); }
+.hljs-attr, .hljs-attribute, .hljs-params { color: var(--hl-attr); }
+.hljs-emphasis { font-style: italic; } .hljs-strong { font-weight: bold; }
+
+/* Detailansicht (Knoten mit values, z.B. Datensatz) */
+#graph-detail { display: none; position: absolute; bottom: 8px; right: 8px; z-index: 1001; max-width: 420px;
+  max-height: 50%; overflow: auto; background: var(--g-panel); border: 1px solid var(--g-border);
+  border-radius: 6px; font: 12px sans-serif; color: var(--g-text); }
+.g-detail-head { background: var(--g-src-head); padding: 4px 10px; font-weight: 600; border-bottom: 1px solid var(--g-border); }
+#graph-detail table { border-collapse: collapse; margin: 4px 0; }
+#graph-detail th, #graph-detail td { padding: 2px 10px; text-align: left; vertical-align: top; }
+#graph-detail th { color: var(--g-muted); font-weight: normal; white-space: nowrap; }
+#graph-detail td { white-space: pre-wrap; word-break: break-word; }
+#graph-detail td.g-null { color: var(--g-muted); font-style: italic; }
+
+/* Rechtsklick-Menue */
+#graph-menu { position: fixed; z-index: 1002; min-width: 180px; background: var(--g-panel);
+  border: 1px solid var(--g-border); border-radius: 6px; padding: 4px 0; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  font: 13px sans-serif; color: var(--g-text); }
+#graph-menu .g-menu-head { padding: 3px 12px 5px; color: var(--g-muted); font-size: 11px;
+  border-bottom: 1px solid var(--g-border); margin-bottom: 3px; max-width: 260px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+#graph-menu button { display: block; width: 100%; text-align: left; background: none; border: 0; margin: 0;
+  padding: 5px 12px; font: inherit; color: inherit; cursor: pointer; }
+#graph-menu button:hover { background: var(--g-src-head); }
