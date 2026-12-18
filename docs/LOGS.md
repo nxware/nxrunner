@@ -66,6 +66,45 @@ Die Args können auch als JSON-String angegeben werden, z.B.:
 --logsources '[{"type": "cmd", "cmd": "journalctl -f"}]'
 ```
 
+## Logfilter
+
+Filter kopieren Einträge beim Hinzufügen in eine weitere Kategorie (und optional mit anderer Stufe). Sie stehen in den Args
+unter dem Schlüssel `logfilter`:
+
+```yaml
+logfilter:
+  - name: filter1
+    filter: { category: apache, level: error, content_regex: ".*forbidden.*" }
+    category: apache_error
+    level: error
+```
+
+| Schlüssel | Pflicht | Beschreibung |
+|-----------|---------|--------------|
+| `name` | nein | Name für die Anzeige (default `filter1`, `filter2`, …) |
+| `filter.category` | nein | Nur Einträge dieser Kategorie |
+| `filter.level` | nein | Mindeststufe (`error` trifft auch `alert`) |
+| `filter.content_regex` | nein | Regulärer Ausdruck, der im Text gefunden werden muss (Python `re.search`, groß/klein beachten; `(?i)` am Anfang ignoriert es) |
+| `category` | ja | Kategorie der Kopie |
+| `level` | nein | Stufe der Kopie, sonst die des Originals |
+
+- Ein Filter sieht nie Einträge seiner Ziel-Kategorie, so entstehen keine Schleifen.
+- Das Original bleibt in seiner Kategorie, die Kopie kommt zusätzlich in die Ziel-Kategorie.
+- Jeder Filter prüft das Original. Eine Kopie läuft nur noch durch die nachfolgenden Filter, so lassen sich Filter
+  verketten. Ein Eintrag landet höchstens einmal in jeder Kategorie.
+- `on_info`, `on_error` und `on_alert` werden nur für das Original ausgelöst.
+- Bei einem Treffer wird das Event `on_{category}` mit der Ziel-Kategorie ausgelöst (z.B. `on_apache_error`), die Werte
+  sind die der Kopie. Mehrere Filter mit demselben Ziel teilen sich das Event.
+- Statt `level` geht auch `importance`.
+
+### Menüpunkt „Filter“
+
+Zeigt alle Filter mit Treffern und Event. Über „Logfilter anlegen (nur zur Laufzeit)“ oder den Job `filter_add` lassen
+sich weitere Filter anlegen. Sie werden **nicht** gespeichert, sind als „(Laufzeit)“ markiert und lassen sich wieder
+entfernen (Job `filter_remove`). Mit „Bearbeiten“ öffnet sich eine eigene Seite, auf der sich alle Werte eines
+Laufzeitfilters ändern lassen (Job `filter_update`, `new_name` zum Umbenennen). Die Treffer bleiben dabei erhalten. Über „YAML“ wird die Konfiguration eines Filters angezeigt, die sich so in die Args
+übernehmen lässt.
+
 ## Jobs
 
 ```json
@@ -76,6 +115,10 @@ Die Args können auch als JSON-String angegeben werden, z.B.:
 {"type": "log", "op": "source_stop", "id": 0}
 {"type": "log", "op": "source_add", "source_type": "cmd", "cmd": "journalctl -f", "start": true}
 {"type": "log", "op": "source_remove", "id": 3}
+{"type": "log", "op": "filters"}
+{"type": "log", "op": "filter_add", "filter_category": "apache", "filter_level": "error", "content_regex": "forbidden", "category": "apache_error"}
+{"type": "log", "op": "filter_update", "name": "filter1", "content_regex": "denied", "category": "apache_error"}
+{"type": "log", "op": "filter_remove", "name": "filter1"}
 {"type": "log", "op": "clear"}
 ```
 

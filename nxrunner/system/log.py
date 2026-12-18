@@ -13,6 +13,7 @@ LogFoundation: nimmt Log-Eintraege entgegen, haelt die letzten logmax im Speiche
         {"type": "log", "op": "source_stop", "id": 0}
         {"type": "log", "op": "source_add", "source_type": "cmd", "cmd": "journalctl -f"}   # nur zur Laufzeit
         {"type": "log", "op": "source_remove", "id": 3}
+        {"type": "log", "op": "filter_add", "filter_category": "apache", "content_regex": "forbidden", "category": "apache_error"}
 
     Args (z.B. nweb.yml), Schluessel 'logsources', Liste von Quellen:
         logsources:
@@ -38,6 +39,16 @@ LogFoundation: nimmt Log-Eintraege entgegen, haelt die letzten logmax im Speiche
 
     Optional je Quelle: category (statt der automatischen), importance (fest statt aus dem Text erkannt),
     autostart: true (beim Laden starten). Sonst werden Quellen in der GUI gestartet und gestoppt.
+
+    Args, Schluessel 'logfilter': Eintraege beim Hinzufuegen in eine andere Kategorie (und Stufe) kopieren
+        logfilter:
+          - name: filter1
+            filter: { category: apache, level: error, content_regex: ".*forbidden.*" }   # alles optional
+            category: apache_error                # Ziel-Kategorie
+            level: error                          # optional, neue Stufe
+    level im filter ist die Mindeststufe. Das Original bleibt, die Kopie kommt in die Ziel-Kategorie. Ein Filter sieht
+    nie Eintraege seiner Ziel-Kategorie; eine Kopie laeuft nur durch die nachfolgenden Filter. Bei einem Treffer wird
+    das Event on_{category} (Ziel-Kategorie) mit der Kopie ausgeloest.
 
     Events: on_info (importance info), on_error (importance error), on_alert (importance alert), Werte wie ein Eintrag.
 """
@@ -108,6 +119,49 @@ def guess_importance(text, default='info'):
         if pattern.search(text):
             return importance
     return default
+
+
+LIVE_JS = """
+function logLiveRow(e) {
+  const tr = document.createElement('tr');
+  const cells = [new Date(e.created * 1000).toLocaleString(), e.importance, e.category, e.text];
+  cells.forEach((v, i) => {
+    const td = document.createElement('td');
+    if (i === 3) { const c = document.createElement('code'); c.style.whiteSpace = 'pre-wrap'; c.textContent = v; td.appendChild(c); }
+    else { td.textContent = v; }
+    if (i === 1) { td.style.color = LOG_LIVE.colors[v] || ''; }
+    tr.appendChild(td);
+  });
+  return tr;
+}
+function logLivePoll() {
+  if (document.getElementById('log_live_pause').checked) return;
+  const val = id => document.getElementById(id).value;
+  fetch(base_url(), post({type: LOG_LIVE.type, op: 'entries', since: LOG_LIVE.since, limit: LOG_LIVE.max,
+                          category: val('log_live_category'), importance: val('log_live_importance'), q: val('log_live_q')}))
+    .then(r => r.json()).then(r => {
+      if (!r.success) return;
+      const body = document.getElementById('log_live_body');
+      r.entries.slice().reverse().forEach(e => {
+        body.insertBefore(logLiveRow(e), body.firstChild);
+        LOG_LIVE.since = Math.max(LOG_LIVE.since, e.created);
+      });
+      while (body.rows.length > LOG_LIVE.max) body.deleteRow(-1);
+    });
+}
+function logLiveClear() {
+  document.getElementById('log_live_body').innerHTML = '';
+}
+document.addEventListener('DOMContentLoaded', function() {
+  logLivePoll();
+  setInterval(logLivePoll, LOG_LIVE.interval);
+});
+"""
+
+ENTRY_PARAMS = {'text': 'Text', 'created': 'Unix-Zeit', 'category': 'Kategorie', 'importance': ' | '.join(IMPORTANCES)}
+
+IMPORTANCE_COLORS = {'verbose': '#6c757d', 'debug': '#6c757d', 'info': '#007bff', 'warning': '#a70',
+                     'error': '#dc3545', 'alert': '#ff6b6b'}
 
 
 class LogSource:
@@ -356,7 +410,81 @@ class EventLogSource(LogSource):
         self.sink(text, self.category, importance)
 
 
+class LogFilter:
+    """ Eintrag aus dem Arg logfilter: passende Eintraege bekommen eine neue Kategorie und optional eine neue Stufe """
+
+    def __init__(self, conf: dict, index=0):
+        self.conf = dict(conf)
+        match = conf.get('filter') or {}
+        if not isinstance(match, dict):
+            raise ValueError("filter muss ein Objekt sein")
+        self.name = str(conf.get('name') or f'filter{index + 1}')
+        self.match_category = str(match.get('category') or '')
+        level = match.get('level', match.get('importance'))
+        self.match_level = normalize_importance(level, None) if level else None
+        regex = match.get('content_regex')
+        self.regex = re.compile(str(regex)) if regex else None
+        self.category = str(conf.get('category') or '').strip()
+        if not self.category:
+            raise ValueError("category (Ziel) fehlt")
+        level = conf.get('level', conf.get('importance'))
+        self.level = normalize_importance(level, None) if level else None
+        self.hits = 0
+        self.runtime = False  # True = zur Laufzeit angelegt (nicht in den Args gespeichert)
+
+    def to_conf(self) -> dict:
+        """ Konfiguration wie im Arg logfilter (nur gesetzte Werte) """
+        match = {}
+        if self.match_category:
+            match['category'] = self.match_category
+        if self.match_level:
+            match['level'] = self.match_level
+        if self.regex is not None:
+            match['content_regex'] = self.regex.pattern
+        res = {'name': self.name, 'filter': match, 'category': self.category}
+        if self.level:
+            res['level'] = self.level
+        return res
+
+    def to_yaml(self) -> str:
+        import yaml
+        return yaml.safe_dump({'logfilter': [self.to_conf()]}, allow_unicode=True, sort_keys=False,
+                              default_flow_style=False)
+
+    def matches(self, entry: dict) -> bool:
+        if entry['category'] == self.category:
+            return False  # die eigene Ziel-Kategorie sieht der Filter nie
+        if self.match_category and entry['category'] != self.match_category:
+            return False
+        if self.match_level and IMPORTANCES.index(entry['importance']) < IMPORTANCES.index(self.match_level):
+            return False
+        return self.regex is None or self.regex.search(entry['text']) is not None
+
+    def apply(self, entry: dict):
+        """ :return: Kopie von entry mit neuer Kategorie (und Stufe), wenn er passt, sonst None """
+        if not self.matches(entry):
+            return None
+        copy = dict(entry, category=self.category)
+        if self.level:
+            copy['importance'] = self.level
+        self.hits += 1
+        return copy
+
+    def event_name(self):
+        return 'on_' + self.category
+
+    def description(self):
+        res = [f"category = {self.match_category}"] if self.match_category else []
+        if self.match_level:
+            res.append(f"level >= {self.match_level}")
+        if self.regex is not None:
+            res.append(f"text ~ /{self.regex.pattern}/")
+        return ', '.join(res) or 'alle'
+
+
 SOURCE_TYPES = {'ssh': SshLogSource, 'cmd': CmdLogSource, 'mqtt': MqttLogSource, 'event': EventLogSource}
+SOURCE_TYPE_TITLES = {'ssh': "ssh – Datei oder Befehl auf einem SSH-Host", 'cmd': "cmd – lokaler Befehl",
+                      'mqtt': "mqtt – MQTT-Topic", 'event': "event – Events eines Runners"}
 DOCS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'docs', 'LOGS.md')
 
 
@@ -368,6 +496,7 @@ class LogFoundation(r.BaseJobExecutor):
 
     TAGS = ['system', 'log']
     ARG_KEY = 'logsources'
+    FILTER_KEY = 'logfilter'
 
     def __init__(self, type='log', logmax=10000, page_size=200):
         super().__init__(type)
@@ -376,8 +505,9 @@ class LogFoundation(r.BaseJobExecutor):
         self.entries = collections.deque(maxlen=self.logmax)
         self.lock = threading.Lock()
         self._sources = None
+        self._filters = None
         self.define_vars('logmax', 'page_size')
-        entry = {'text': 'Text', 'created': 'Unix-Zeit', 'category': 'Kategorie', 'importance': ' | '.join(IMPORTANCES)}
+        entry = ENTRY_PARAMS
         self.define_event('on_info', entry, description="Eintrag mit importance info")
         self.define_event('on_error', entry, description="Eintrag mit importance error")
         self.define_event('on_alert', entry, description="Eintrag mit importance alert")
@@ -399,14 +529,39 @@ class LogFoundation(r.BaseJobExecutor):
         importance = normalize_importance(importance) if importance else guess_importance(text)
         entry = {'text': text, 'created': float(created) if created else time.time(),
                  'category': str(category or 'default'), 'importance': importance}
+        copies = self.apply_filters(entry)
         with self.lock:
             self.entries.append(entry)
+            self.entries.extend(copies)
         if importance in ('info', 'error', 'alert'):
             self.emit_event('on_' + importance, **entry)
+        for copy in copies:
+            self.emit_event('on_' + copy['category'], **copy)
         return entry
 
-    def filtered(self, category='', importance='', q='', limit=0) -> list:
-        """ Eintraege (neueste zuerst), importance = Mindeststufe """
+    def apply_filters(self, entry: dict) -> list:
+        """
+          Kopien von entry aus den Logfiltern. Jeder Filter prueft das Original; eine Kopie laeuft nur noch durch die
+          nachfolgenden Filter (keine Schleifen). Je Kategorie hoechstens ein Eintrag (Original oder Kopie)
+        """
+        filters = self.filters()
+        copies = []
+        seen = {entry['category']}
+        queue = [(entry, 0)]
+        while queue:
+            current, start = queue.pop(0)
+            for i in range(start, len(filters)):
+                if filters[i].category in seen:
+                    continue
+                copy = filters[i].apply(current)
+                if copy is not None:
+                    seen.add(copy['category'])
+                    copies.append(copy)
+                    queue.append((copy, i + 1))
+        return copies
+
+    def filtered(self, category='', importance='', q='', limit=0, since=0) -> list:
+        """ Eintraege (neueste zuerst), importance = Mindeststufe, since = nur neuer als diese Unix-Zeit """
         with self.lock:
             items = list(self.entries)
         level = IMPORTANCES.index(importance) if importance in IMPORTANCES else 0
@@ -414,7 +569,8 @@ class LogFoundation(r.BaseJobExecutor):
         res = [e for e in reversed(items)
                if (not category or e['category'] == category)
                and IMPORTANCES.index(e['importance']) >= level
-               and (not q or q in e['text'].lower())]
+               and (not q or q in e['text'].lower())
+               and (not since or e['created'] > since)]
         return res[:limit] if limit else res
 
     def categories(self) -> list:
@@ -425,16 +581,78 @@ class LogFoundation(r.BaseJobExecutor):
     # Quellen
     # ------------------------------------------------------------------
 
-    def args_value(self):
+    def args_value(self, key=None, marker='type'):
+        """ Liste aus dem Arg key (default logsources); ein dict mit marker gilt als ein Eintrag """
         args = getattr(self.getRoot(), 'args', None)
         if args is None or not hasattr(args, 'get'):
             args = u.Args()
-        value = args.get(self.ARG_KEY, None)
+        value = args.get(key or self.ARG_KEY, None)
         if isinstance(value, str) and value.strip()[:1] in ('[', '{'):
             value = json.loads(value)
         if isinstance(value, dict):
-            value = [value] if 'type' in value else list(value.values())
+            value = [value] if marker in value else [{'name': k, **v} for k, v in value.items() if isinstance(v, dict)]
         return value or []
+
+    def filters(self) -> list:
+        """ Filter aus dem Arg logfilter, einmalig erzeugt (erst wenn der Runner eingehaengt ist) """
+        if self._filters is None:
+            if self.getRoot() is self:
+                return []  # Args noch nicht verfuegbar
+            res = []
+            for i, conf in enumerate(self.args_value(self.FILTER_KEY, 'filter')):
+                try:
+                    res.append(LogFilter(conf, i))
+                except (ValueError, TypeError, AttributeError, re.error) as e:
+                    self.error(f"Logfilter ungueltig: {conf!r}: {e}")
+            for log_filter in res:
+                self.define_filter_event(log_filter)
+            self._filters = res
+        return self._filters
+
+    def define_filter_event(self, log_filter: LogFilter):
+        self.define_event(log_filter.event_name(), ENTRY_PARAMS,
+                          description=f"Eintrag von Logfilter {log_filter.name} in {log_filter.category}")
+
+    def log_filter(self, name) -> LogFilter:
+        for log_filter in self.filters():
+            if log_filter.name == str(name):
+                return log_filter
+        raise KeyError(f"Logfilter {name} nicht gefunden")
+
+    def add_filter(self, conf: dict) -> LogFilter:
+        """ Filter zur Laufzeit anlegen (nicht gespeichert) """
+        filters = self.filters()
+        if self._filters is None:
+            self._filters = filters = []
+        names = {f.name for f in filters}
+        if conf.get('name') in names:
+            raise ValueError(f"Logfilter {conf['name']} gibt es schon")
+        if not conf.get('name'):
+            i = len(filters) + 1
+            while f'filter{i}' in names:
+                i += 1
+            conf['name'] = f'filter{i}'
+        log_filter = LogFilter(conf, len(filters))
+        log_filter.runtime = True
+        filters.append(log_filter)
+        self.define_filter_event(log_filter)
+        return log_filter
+
+    def update_filter(self, name, conf: dict) -> LogFilter:
+        """ Laufzeit-Filter ersetzen (gleiche Position, Treffer bleiben); conf['name'] leer = Name beibehalten """
+        old = self.log_filter(name)
+        if not old.runtime:
+            raise ValueError("Nur zur Laufzeit angelegte Filter koennen bearbeitet werden")
+        conf['name'] = conf.get('name') or old.name
+        if conf['name'] != old.name and conf['name'] in {f.name for f in self.filters()}:
+            raise ValueError(f"Logfilter {conf['name']} gibt es schon")
+        filters = self.filters()
+        log_filter = LogFilter(conf, filters.index(old))
+        log_filter.runtime = True
+        log_filter.hits = old.hits
+        filters[filters.index(old)] = log_filter
+        self.define_filter_event(log_filter)
+        return log_filter
 
     def sources(self) -> list:
         """ Quellen aus dem Arg logsources, einmalig erzeugt (Zustand running bleibt erhalten) """
@@ -475,6 +693,7 @@ class LogFoundation(r.BaseJobExecutor):
         end = time.time() + wait_s
         while self.getRoot() is self and time.time() < end:
             time.sleep(1)
+        self.filters()  # definiert die Events on_{category} der Filter
         for src in self.sources():
             if src.autostart:
                 self.start_source(src)
@@ -498,10 +717,10 @@ class LogFoundation(r.BaseJobExecutor):
             return self.fail("text fehlt")
         return self.success('ok', entry=self.add(text, category, importance or None))
 
-    @op("Log-Eintraege, neueste zuerst; importance = Mindeststufe, q = Suchtext", success={'entries': 'list'},
-        name='entries')
-    def entries_op(self, category: str = '', importance: str = '', q: str = '', limit: int = 100):
-        return self.success(entries=self.filtered(category, importance, q, limit))
+    @op("Log-Eintraege, neueste zuerst; importance = Mindeststufe, q = Suchtext, since = nur neuer als (Unix-Zeit)",
+        success={'entries': 'list'}, name='entries')
+    def entries_op(self, category: str = '', importance: str = '', q: str = '', limit: int = 100, since: float = 0):
+        return self.success(entries=self.filtered(category, importance, q, int(limit), float(since or 0)))
 
     @op("Alle Log-Eintraege im Speicher loeschen", name='clear')
     def clear_op(self):
@@ -550,6 +769,56 @@ class LogFoundation(r.BaseJobExecutor):
         self.add(f"Logquelle {src.category} entfernt", 'log', 'info')
         return self.success(f"{src.category} entfernt", ui_reload=True)
 
+    @op("Logfilter mit Konfiguration", success={'filters': 'list'}, name='filters')
+    def filters_op(self):
+        return self.success(filters=[dict(f.to_conf(), hits=f.hits, runtime=f.runtime) for f in self.filters()])
+
+    @op("Logfilter zur Laufzeit anlegen (nicht gespeichert); filter_* = Bedingungen, category/level = Kopie",
+        success={'filter': 'dict'}, name='filter_add')
+    def filter_add_op(self, name: str = '', filter_category: str = '', filter_level: str = '', content_regex: str = '',
+                      category: str = '', level: str = ''):
+        conf = self.filter_conf(name, filter_category, filter_level, content_regex, category, level)
+        try:
+            log_filter = self.add_filter(conf)
+        except (ValueError, re.error) as e:
+            return self.fail(f"Logfilter nicht angelegt: {e}")
+        self.add(f"Logfilter {log_filter.name} angelegt", 'log', 'info')
+        return self.success(f"{log_filter.name} angelegt", filter=log_filter.to_conf(), ui_reload=True)
+
+    @op("Zur Laufzeit angelegten Logfilter aendern; new_name leer = Name beibehalten", success={'filter': 'dict'},
+        name='filter_update')
+    def filter_update_op(self, name: str = '', new_name: str = '', filter_category: str = '', filter_level: str = '',
+                         content_regex: str = '', category: str = '', level: str = ''):
+        conf = self.filter_conf(new_name, filter_category, filter_level, content_regex, category, level)
+        try:
+            log_filter = self.update_filter(name, conf)
+        except KeyError as e:
+            return self.fail(e.args[0])
+        except (ValueError, re.error) as e:
+            return self.fail(f"Logfilter nicht geaendert: {e}")
+        self.add(f"Logfilter {log_filter.name} geaendert", 'log', 'info')
+        return self.success(f"{log_filter.name} gespeichert", filter=log_filter.to_conf())
+
+    @staticmethod
+    def filter_conf(name, filter_category, filter_level, content_regex, category, level) -> dict:
+        """ Konfiguration wie im Arg logfilter aus Formularwerten """
+        match = {k: str(v).strip() for k, v in dict(category=filter_category, level=filter_level,
+                                                      content_regex=content_regex).items() if str(v or '').strip()}
+        return {'name': str(name or '').strip(), 'filter': match, 'category': str(category or '').strip(),
+                'level': str(level or '').strip()}
+
+    @op("Zur Laufzeit angelegten Logfilter entfernen", name='filter_remove')
+    def filter_remove_op(self, name: str = ''):
+        try:
+            log_filter = self.log_filter(name)
+        except KeyError as e:
+            return self.fail(e.args[0])
+        if not log_filter.runtime:
+            return self.fail("Nur zur Laufzeit angelegte Filter koennen entfernt werden")
+        self.filters().remove(log_filter)
+        self.add(f"Logfilter {log_filter.name} entfernt", 'log', 'info')
+        return self.success(f"{log_filter.name} entfernt", ui_reload=True)
+
     @op("Logquelle stoppen", success={'source': 'dict'}, name='source_stop')
     def source_stop_op(self, id: str = ''):
         try:
@@ -567,9 +836,17 @@ class LogFoundation(r.BaseJobExecutor):
     def btn(self, title, op_name, hint, **params):
         return self.action_btn(dict(type=self.type, op=op_name, title=title, **params), hint=hint)
 
+    def nav(self, p: base.Page, active=None):
+        """ obere Navigation, active = Titel der aktuellen Seite """
+        p.nav(("Index", self.link(self.part_index), "Logquellen und gespeicherte Einträge"),
+              ("Add", self.link(self.part_add), "Logquelle (nur zur Laufzeit) oder Eintrag hinzufügen"),
+              ("Live", self.link(self.part_live), "Neue Einträge laufend anzeigen"),
+              ("Filter", self.link(self.part_filter), "Logfilter anzeigen und anlegen"),
+              active=active)
+
     def part_index(self, p: base.Page, params={}):
+        self.nav(p, "Index")
         self.part_sources(p)
-        self.part_source_add(p)
         with p.section(h="Log"):
             p.div(self.btn("Leeren", 'clear', "Alle Einträge im Speicher löschen") + ' ' +
                   w.a("Neu laden", self.link(self.part_index), hint="Seite mit den neuesten Einträgen neu laden"))
@@ -579,9 +856,30 @@ class LogFoundation(r.BaseJobExecutor):
                    filters={'category': ("Kategorie", lambda e: e['category']),
                             'importance': ("Stufe", lambda e: e['importance'])},
                    count="{shown} / {total} Einträge", empty="Keine Log-Einträge")
-        self.part_add(p)
 
-    def part_add(self, p: base.Page):
+    def part_add(self, p: base.Page, params={}):
+        self.nav(p, "Add")
+        self.part_source_add(p)
+        self.part_entry_add(p)
+
+    def part_live(self, p: base.Page, params={}):
+        self.nav(p, "Live")
+        with p.section(h="Live"):
+            p.form_input('log_live_category', "Kategorie", id='log_live_category', placeholder='alle',
+                         suggestions=self.categories(), hint="Nur Einträge dieser Kategorie")
+            p.form_input('log_live_importance', "Mindeststufe", id='log_live_importance', placeholder='alle',
+                         suggestions=IMPORTANCES, hint="Nur Einträge ab dieser Stufe")
+            p.form_input('log_live_q', "Suche", id='log_live_q', placeholder='Text', hint="Nur Einträge mit diesem Text")
+            p('<label title="Abfrage anhalten, angezeigte Einträge bleiben stehen">'
+              '<input type="checkbox" id="log_live_pause"/> Pause</label> ')
+            p(w.button_js("Leeren", 'logLiveClear();', hint="Angezeigte Einträge entfernen (Log bleibt erhalten)"))
+            p('<table class="log_live"><thead><tr><th>Zeit</th><th>Stufe</th><th>Kategorie</th><th>Text</th></tr>'
+              '</thead><tbody id="log_live_body"></tbody></table>')
+            config = {'type': self.type, 'since': 0, 'max': self.page_size, 'interval': 2000,
+                      'colors': IMPORTANCE_COLORS}
+            p.script('const LOG_LIVE = ' + json.dumps(config) + ';' + LIVE_JS)
+
+    def part_entry_add(self, p: base.Page):
         with p.section(h="Eintrag hinzufügen"):
             p.form_input('log_text', "Text", id='log_text', placeholder='Nachricht')
             p.form_input('log_category', "Kategorie", id='log_category', placeholder='default')
@@ -610,9 +908,98 @@ class LogFoundation(r.BaseJobExecutor):
             ])
             p.div(docs)
 
+    def part_filter(self, p: base.Page, params={}):
+        self.nav(p, "Filter")
+        self.part_filters(p)
+        self.part_filter_add(p)
+
+    def part_filters(self, p: base.Page):
+        with p.section(h="Logfilter"):
+            docs = w.a("Konfiguration", self.link(self.part_docs), hint="Beschreibung der Logfilter")
+            col = w.Grid.col
+            p.grid(self.filters(), [
+                col('name', "Name", value=lambda f: f.name + (' (Laufzeit)' if f.runtime else '')),
+                col('filter', "Filter", value=lambda f: f.description()),
+                col('category', "Ziel-Kategorie", value=lambda f: f.category),
+                col('level', "Neue Stufe", value=lambda f: f.level or '-'),
+                col('event', "Event", value=lambda f: f.event_name()),
+                col('hits', "Treffer", value=lambda f: f.hits),
+                col('actions', '', html=True, sortable=False, value=self.col_filter_actions),
+            ], empty=f"Keine Logfilter, im Arg '{self.FILTER_KEY}' eintragen oder unten anlegen")
+            p.div(docs)
+
+    def col_filter_actions(self, log_filter: LogFilter):
+        res = w.a("YAML", self.link(self.part_filter_yaml, name=log_filter.name),
+                  hint=f"Konfiguration von {log_filter.name} als YAML für das Arg {self.FILTER_KEY}")
+        if log_filter.runtime:
+            res += ' ' + w.a("Bearbeiten", self.link(self.part_filter_edit, name=log_filter.name),
+                             hint=f"Logfilter {log_filter.name} auf eigener Seite bearbeiten")
+            res += ' ' + self.btn("Entfernen", 'filter_remove', f"Logfilter {log_filter.name} entfernen",
+                                  name=log_filter.name)
+        return res
+
+    def part_filter_add(self, p: base.Page):
+        with p.section(h="Logfilter anlegen (nur zur Laufzeit)"):
+            data = self.filter_form(p, dict(type=self.type, op='filter_add'), {}, 'name')
+            p(self.action_btn_parametric("Anlegen", data, hint="Logfilter anlegen (wird nicht gespeichert)"))
+
+    def filter_form(self, p: base.Page, data: dict, values: dict, name_key: str) -> dict:
+        """
+          Eingabefelder eines Filters, vorbelegt mit values (Feld -> Wert)
+          :param name_key: Job-Parameter fuer den Namen (name beim Anlegen, new_name beim Bearbeiten)
+          :return: data ergaenzt um die Feld-Referenzen fuer action_btn_parametric
+        """
+        fields = [(name_key, "Name", 'leer = automatisch', "Name des Filters", None),
+                  ('filter_category', "Filter: Kategorie", 'alle', "Nur Einträge dieser Kategorie", self.categories()),
+                  ('filter_level', "Filter: Mindeststufe", 'alle', "Nur Einträge ab dieser Stufe", IMPORTANCES),
+                  ('content_regex', "Filter: Regex", '.*forbidden.*', "Regulärer Ausdruck, der im Text vorkommen muss",
+                   None),
+                  ('category', "Ziel-Kategorie", 'apache_error', "Kategorie der Kopie (Pflicht)", None),
+                  ('level', "Neue Stufe", 'leer = beibehalten', "Stufe der Kopie", IMPORTANCES)]
+        for name, title, placeholder, hint, suggestions in fields:
+            extra = {'suggestions': suggestions} if suggestions else {}
+            p.form_input('lf_' + name, title, id='lf_' + name, placeholder=placeholder, hint=hint,
+                         value=esc(values.get(name, '')), **extra)
+            data[name] = '#lf_' + name
+        return data
+
+    def part_filter_edit(self, p: base.Page, params={}):
+        self.nav(p, "Filter")
+        try:
+            log_filter = self.log_filter(params.get('name', ''))
+        except KeyError as e:
+            p(w.alert_info(e.args[0]))
+            return
+        if not log_filter.runtime:
+            p(w.alert_info(f"Logfilter {log_filter.name} stammt aus den Args und kann hier nicht bearbeitet werden."))
+            return
+        with p.section(h=f"Logfilter {log_filter.name} bearbeiten (nur zur Laufzeit)"):
+            values = {'new_name': log_filter.name, 'filter_category': log_filter.match_category,
+                      'filter_level': log_filter.match_level or '', 'category': log_filter.category,
+                      'content_regex': log_filter.regex.pattern if log_filter.regex is not None else '',
+                      'level': log_filter.level or ''}
+            data = self.filter_form(p, dict(type=self.type, op='filter_update', name=log_filter.name), values,
+                                    'new_name')
+            p.prop("Treffer", log_filter.hits)
+            back = "function(r){ if (r.success) location.href=" + json.dumps(self.link(self.part_filter)) + "; }"
+            p(self.action_btn_parametric("Speichern", data, on_success=back,
+                                         hint="Änderungen übernehmen (Treffer bleiben, wird nicht gespeichert)") + ' ' +
+              w.a("Abbrechen", self.link(self.part_filter), hint="Ohne Änderungen zurück zur Filterliste"))
+
+    def part_filter_yaml(self, p: base.Page, params={}):
+        self.nav(p, "Filter")
+        try:
+            log_filter = self.log_filter(params.get('name', ''))
+        except KeyError as e:
+            p(w.alert_info(e.args[0]))
+            return
+        with p.section(h=f"Logfilter {log_filter.name} als YAML"):
+            p.div(f"Zum dauerhaften Speichern in die Args (z.B. nweb.yml) unter '{self.FILTER_KEY}' eintragen.")
+            p.pre(log_filter.to_yaml(), escape=True)
+
     def part_docs(self, p: base.Page, params={}):
         """ Konfiguration der Logquellen aus docs/LOGS.md (ohne die Datei: Modul-Doku) """
-        p.div(w.a("Zurück", self.link(self.part_index), hint="Zurück zur Log-Übersicht"))
+        self.nav(p)
         if os.path.isfile(DOCS_FILE):
             with open(DOCS_FILE, encoding='utf-8') as f:
                 p.markdown(f.read())
@@ -621,8 +1008,7 @@ class LogFoundation(r.BaseJobExecutor):
 
     def part_source_add(self, p: base.Page):
         with p.section(h="Logquelle hinzufügen (nur zur Laufzeit)"):
-            p.form_input('src_type', "Typ", id='src_type', placeholder=' | '.join(SOURCE_TYPES),
-                         suggestions=list(SOURCE_TYPES), hint="Art der Quelle")
+            p.form_select('src_type', "Typ", SOURCE_TYPE_TITLES, id='src_type', hint="Art der Quelle")
             fields = {}
             for name, title, placeholder, hint in SOURCE_FIELDS:
                 extra = {'suggestions': IMPORTANCES} if name == 'importance' else {}
@@ -664,7 +1050,5 @@ class LogFoundation(r.BaseJobExecutor):
 
     @staticmethod
     def col_importance(e):
-        colors = {'verbose': '#6c757d', 'debug': '#6c757d', 'info': '#007bff', 'warning': '#a70',
-                  'error': '#dc3545', 'alert': '#ff6b6b'}
-        style = f"color:{colors[e['importance']]};font-weight:{'bold' if e['importance'] == 'alert' else 'normal'}"
+        style = f"color:{IMPORTANCE_COLORS[e['importance']]};font-weight:{'bold' if e['importance'] == 'alert' else 'normal'}"
         return f'<span style="{style}">{e["importance"]}</span>'

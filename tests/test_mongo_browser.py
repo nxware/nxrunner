@@ -93,6 +93,23 @@ class MongoBrowserTest(unittest.TestCase):
         self.assertIn('Tabellenansicht', self.page(self.m.part_col, {'db': 't', 'col': 'people'}))
         self.assertIn('x' * 120 + '...', self.page(self.m.part_col, {'db': 't', 'col': 'people', 'view': 'table'}))
 
+    def test_shorten_large_fields(self):
+        big = 'y' * 4000
+        self.col.insert_one(dict(_id='big', small='ok', big=big, nested={'data': big, 'n': 1}, items=[big, 2]))
+        short = self.m.shorten_value(self.col.find_one({'_id': 'big'}))
+        self.assertEqual(short['small'], 'ok')
+        self.assertEqual(short['nested']['n'], 1)
+        self.assertEqual(short['items'][1], 2)
+        for value in (short['big'], short['nested']['data'], short['items'][0]):
+            self.assertIn('[gekuerzt, 3.9 KB]', value)
+            self.assertLess(len(value), 300)
+        self.assertEqual(self.m.shorten_value('z' * 3000), 'z' * 3000)
+        html = self.page(self.m.part_col, {'db': 't', 'col': 'people'})
+        self.assertIn('gekuerzt', html)
+        self.assertNotIn(big, html)
+        # Bearbeiten zeigt das Feld vollstaendig
+        self.assertIn(big, self.page(self.m.part_doc, {'db': 't', 'col': 'people', 'key': '"big"'}))
+
     def test_pager(self):
         html = self.page(self.m.part_col, {'db': 't', 'col': 'people', 'limit': '2'})
         self.assertIn('1 - 2 / 3', html)

@@ -2,7 +2,8 @@
 Datenbank-Browser fuer MongoDB (nxrunner.db.mongo:MongoDB)
 
   - Kollektionen mit Anzahl der Dokumente
-  - Dokumentansicht (JSON) und Tabellenansicht, umschaltbar ueber view=docs|table
+  - Dokumentansicht (JSON) und Tabellenansicht, umschaltbar ueber view=docs|table,
+    Felder ab 3 KB werden dort gekuerzt angezeigt (beim Bearbeiten vollstaendig)
   - Dokument anlegen, bearbeiten (als Extended JSON) und loeschen
   - Kollektion leeren (alle Dokumente loeschen, Indizes bleiben)
 
@@ -24,6 +25,8 @@ class MongoBrowserMixin:
     """ Erwartet self.client (pymongo.MongoClient) und self.json_util (bson.json_util) """
     BROWSER_PAGE_SIZE = 50
     BROWSER_CELL_LEN = 120
+    BROWSER_FIELD_MAX = 3 * 1024  # Felder ab dieser Groesse (Bytes) gekuerzt anzeigen
+    BROWSER_FIELD_PREVIEW = 200
     VIEWS = ('docs', 'table')
 
     def define_browser_sigs(self):
@@ -163,10 +166,25 @@ class MongoBrowserMixin:
                              hint="Dokument loeschen (mit Rueckfrage)")
         return edit + ' ' + delete
 
+    def shorten_value(self, value):
+        """
+          Felder ab BROWSER_FIELD_MAX Bytes (als Extended JSON) werden fuer die Anzeige gekuerzt,
+          dicts und Listen werden durchlaufen, damit nur die grossen Felder gekuerzt werden
+        """
+        if isinstance(value, dict):
+            return {k: self.shorten_value(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.shorten_value(v) for v in value]
+        s = self.json_util.dumps(value)
+        size = len(s.encode('utf-8'))
+        if size < self.BROWSER_FIELD_MAX:
+            return value
+        return f"{s[:self.BROWSER_FIELD_PREVIEW]}... [gekuerzt, {size / 1024:.1f} KB]"
+
     def ui_docs_view(self, p: b.Page, db: str, col: str, docs: list):
         for doc in docs:
             p.div(self.ui_doc_actions(db, col, self.doc_key(doc), 'docs'))
-            p.pre(self.json_util.dumps(doc, indent=2), escape=True)
+            p.pre(self.json_util.dumps(self.shorten_value(doc), indent=2), escape=True)
 
     def table_cell(self, value):
         """ lange Werte in der Tabellenansicht kuerzen """
@@ -175,7 +193,8 @@ class MongoBrowserMixin:
         return value
 
     def ui_table_view(self, p: b.Page, db: str, col: str, docs: list, params: dict, limit: int):
-        rows = [{k: self.table_cell(v) for k, v in row.items()} for row in self.grid_rows(docs)]
+        rows = [{k: self.table_cell(v) for k, v in row.items()}
+                for row in self.grid_rows(map(self.shorten_value, docs))]
         cols = self.grid_cols(rows)
         for row, doc in zip(rows, docs):
             row['__key'] = self.doc_key(doc)
