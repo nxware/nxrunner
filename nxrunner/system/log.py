@@ -72,18 +72,39 @@ from nwebclient.runner import op
 IMPORTANCES = ['verbose', 'debug', 'info', 'warning', 'error', 'alert']
 
 # Felder des Formulars fuer Laufzeit-Quellen: (Name, Titel, Platzhalter, Tooltip)
+# (Name, Titel, Platzhalter, Tooltip, Typen; None = alle Typen)
 SOURCE_FIELDS = [
-    ('host', "Host", 'ssh/mqtt-Host', "ssh: SSH-Host, mqtt: Broker"),
-    ('file', "Datei", '/var/log/syslog', "ssh: Datei, der mit tail -F gefolgt wird"),
-    ('cmd', "Befehl", 'journalctl -f', "ssh/cmd: Befehl, dessen Ausgabe geloggt wird"),
-    ('topic', "Topic", 'logs/#', "mqtt: Topic"),
-    ('port', "Port", '1883', "mqtt: Port"),
-    ('runner', "Runner", 'mesh', "event: Runner, dessen Events geloggt werden"),
-    ('event', "Event", 'leer = alle', "event: Event-Namen, kommagetrennt"),
-    ('key', "Key", 'text', "event: nur dieser Wert als Text"),
-    ('category', "Kategorie", 'automatisch', "Feste Kategorie statt der automatischen"),
-    ('importance', "Stufe", 'leer = erkennen', "Feste Stufe statt aus dem Text erkannt"),
+    ('host', "Host", 'ssh-Host / Broker', "ssh: SSH-Host, mqtt: Broker", ('ssh', 'mqtt')),
+    ('file', "Datei", '/var/log/syslog', "Datei, der mit tail -F gefolgt wird (statt Befehl)", ('ssh',)),
+    ('cmd', "Befehl", 'journalctl -f', "Befehl, dessen Ausgabe geloggt wird", ('ssh', 'cmd')),
+    ('topic', "Topic", 'logs/#', "MQTT-Topic", ('mqtt',)),
+    ('port', "Port", '1883', "MQTT-Port", ('mqtt',)),
+    ('runner', "Runner", 'mesh', "Runner, dessen Events geloggt werden", ('event',)),
+    ('event', "Event", 'leer = alle', "Event-Namen, kommagetrennt", ('event',)),
+    ('key', "Key", 'text', "Nur dieser Wert des Events als Text", ('event',)),
+    ('category', "Kategorie", 'automatisch', "Feste Kategorie statt der automatischen", None),
+    ('importance', "Stufe", 'leer = erkennen', "Feste Stufe statt aus dem Text erkannt", None),
 ]
+
+# blendet im Formular "Logquelle hinzufuegen" die Felder aus, die nicht zum gewaehlten Typ gehoeren
+SOURCE_FORM_JS = """
+function logSrcFields() {
+  const type = document.getElementById('src_type').value;
+  document.querySelectorAll('.log_src_field').forEach(el => {
+    const types = el.dataset.types;
+    el.style.display = (!types || types.split(' ').includes(type)) ? '' : 'none';
+  });
+}
+document.addEventListener('DOMContentLoaded', function() {
+  document.getElementById('src_type').addEventListener('change', logSrcFields);
+  logSrcFields();
+});
+"""
+
+
+def source_fields_for(kind) -> list:
+    """ Namen der Formularfelder, die zum Quellen-Typ kind gehoeren """
+    return [f[0] for f in SOURCE_FIELDS if f[4] is None or kind in f[4]]
 
 # Erkennung der importance aus dem Text, erste passende Regel gewinnt
 IMPORTANCE_PATTERNS = [
@@ -746,7 +767,10 @@ class LogFoundation(r.BaseJobExecutor):
                       importance: str = '', start: bool = True):
         values = dict(host=host, file=file, cmd=cmd, topic=topic, port=port, runner=runner, event=event, key=key,
                       category=category, importance=importance)
-        conf = {'type': source_type, **{k: str(v).strip() for k, v in values.items() if str(v or '').strip()}}
+        # nur Felder des Typs (ausgeblendete Felder koennen noch Werte enthalten)
+        allowed = source_fields_for(str(source_type).strip().lower())
+        conf = {'type': source_type, **{k: str(v).strip() for k, v in values.items()
+                                        if k in allowed and str(v or '').strip()}}
         try:
             src = self.add_source(conf)
         except ValueError as e:
@@ -1010,13 +1034,33 @@ class LogFoundation(r.BaseJobExecutor):
         with p.section(h="Logquelle hinzufügen (nur zur Laufzeit)"):
             p.form_select('src_type', "Typ", SOURCE_TYPE_TITLES, id='src_type', hint="Art der Quelle")
             fields = {}
-            for name, title, placeholder, hint in SOURCE_FIELDS:
-                extra = {'suggestions': IMPORTANCES} if name == 'importance' else {}
-                p.form_input('src_' + name, title, id='src_' + name, placeholder=placeholder, hint=hint, **extra)
+            complete = self.source_completions()
+            for name, title, placeholder, hint, types in SOURCE_FIELDS:
+                p(f'<div class="log_src_field" data-types="{esc(" ".join(types or []))}">')
+                if name in complete:
+                    values, extra = complete[name]
+                    p.form_autocomplete('src_' + name, title, values, id='src_' + name, placeholder=placeholder,
+                                        hint=hint, **extra)
+                else:
+                    extra = {'suggestions': IMPORTANCES} if name == 'importance' else {}
+                    p.form_input('src_' + name, title, id='src_' + name, placeholder=placeholder, hint=hint, **extra)
+                p('</div>')
                 fields[name] = '#src_' + name
+            p.script(SOURCE_FORM_JS)
             p(self.source_add_btn("Hinzufügen und starten", fields, True,
                                   "Quelle hinzufügen und sofort starten (wird nicht gespeichert)") + ' ' +
               self.source_add_btn("Nur hinzufügen", fields, False, "Quelle hinzufügen, ohne sie zu starten"))
+
+    def source_completions(self) -> dict:
+        """ Feld -> (Werte, kwargs fuer form_autocomplete): Runner des Dispatchers und Events je geladenem Runner """
+        dispatcher = self.getParentClass(r.LazyDispatcher)
+        if dispatcher is None:
+            return {}
+        runners = sorted(str(t) for t in dispatcher.supported_types() if str(t) != self.type)
+        events = {str(runner.type): [d['type'] for d in getattr(runner, 'event_defs', [])]
+                  for runner in dispatcher.loaded() if runner is not self}
+        return {'runner': (runners, {}),
+                'event': ({k: v for k, v in events.items() if v}, {'depends_on': 'src_runner', 'multiple': True})}
 
     def source_add_btn(self, title, fields, start, hint):
         # Key 'type' ist der Job-Typ, der Quellen-Typ wird daher als source_type uebergeben

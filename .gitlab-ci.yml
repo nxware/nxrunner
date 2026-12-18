@@ -1,0 +1,29 @@
+stages:
+  - test
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+.unit-test:
+  stage: test
+  image: python:${PYTHON_VERSION}-slim
+  cache:
+    key: "pip-${PYTHON_VERSION}"
+    paths:
+      - .cache/pip
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends git > /dev/null
+    - python -m pip install -e ".[mongo,crypt]" pytest mongomock pyjwt protobuf
+  script:
+    - python -m pytest tests -v --junitxml=report.xml
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+
+unit-test:
+  extends: .unit-test
+  parallel:
+    matrix:
+      - PYTHON_VERSION: ["3.11", "3.12", "3.13"]
