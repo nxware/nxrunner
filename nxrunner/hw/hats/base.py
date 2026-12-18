@@ -90,6 +90,18 @@ class PiHat(r.BaseJobExecutor):
         except (OSError, subprocess.SubprocessError) as e:
             return -1, str(e)
 
+    def make_dirs(self, path: str) -> bool:
+        """ Verzeichnis anlegen, ohne Rechte per 'sudo -n mkdir -p' """
+        try:
+            os.makedirs(path, exist_ok=True)
+            return True
+        except PermissionError:
+            code, out = self.run_cmd(['mkdir', '-p', path], root=True)
+            if code != 0:
+                self.msg(ERROR, f"Keine Rechte fuer {path}: nxrunner als root starten oder sudo ohne Passwort "
+                                f"erlauben ({out})")
+            return code == 0
+
     def write_file(self, path: str, content: str) -> bool:
         """ Datei schreiben, ohne Rechte per 'sudo -n tee' """
         try:

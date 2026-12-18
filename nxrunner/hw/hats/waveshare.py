@@ -285,8 +285,8 @@ class WaveshareLoRaWanHat(PiHat):
         if read_text(path, None) == self.hat_config():
             self.msg(OK, f"{path} ist aktuell.")
             return False
-        if not os.path.isdir(self.config_d()):
-            self.run_cmd(['mkdir', '-p', self.config_d()], root=True)
+        if not self.make_dirs(self.config_d()):
+            return False
         if not self.write_file(path, self.hat_config()):
             return False
         self.msg(OK, f"{path} geschrieben: SX1262 an {self.spidev}, Pins {self.pins}"
