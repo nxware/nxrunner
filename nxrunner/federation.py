@@ -753,7 +753,7 @@ class Federation(r.BaseJobExecutor):
         remote = row['type']
         local = inst.runner.get(remote, '')
         if local:
-            btn = w.a("oeffnen", f"?type={local}", title=f"Proxy {local} oeffnen")
+            btn = w.a("oeffnen", f"?type={local}", hint=f"Proxy {local} oeffnen")
         else:
             btn = self.action_btn({'type': self.type, 'op': 'add_proxy', 'instance': inst.id, 'runner': remote},
                                   label="Als Proxy", hint=f"{remote} von {inst.id} hier als {remote} verfuegbar machen")
@@ -831,7 +831,7 @@ class Federation(r.BaseJobExecutor):
             btn = self.action_btn({'type': self.type, 'op': 'ping', 'instance': inst.id}, label="Ping",
                                   hint=f"Signierten Test-Job an {inst.id} senden")
             link = w.a(inst.id, self.link(self.part_instance, instance=inst.id),
-                       title="Runner dieser Instanz anzeigen und als Proxy auswaehlen")
+                       hint="Runner dieser Instanz anzeigen und als Proxy auswaehlen")
             proxies = ', '.join(f"{r} → {l}" for r, l in inst.runner.items())
             rows.append([link, inst.name, 'ja' if inst.require_crypt else 'nein',
                          self.format_time(inst.last_seen), proxies, btn])

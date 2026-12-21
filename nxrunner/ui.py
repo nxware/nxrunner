@@ -21,6 +21,14 @@ def load_resource(name):
     return resources.files('nxrunner').joinpath('resources').joinpath(name).read_text(encoding='utf-8')
 
 
+
+def mask_spec(spec) -> str:
+    """ Runner-Spec ohne Argumente: modul:Klasse(...) statt modul:Klasse(key='...'), damit keine Zugangsdaten
+    in der Oberflaeche stehen """
+    text = str(spec)
+    head, sep, _ = text.partition('(')
+    return head.strip() + '(...)' if sep else text
+
 class NxRunner(McpSystem, r.AutoDispatcher):
     """
       Dispatcher von nxrunner mit der neuen Oberflaeche /pysys/ui (Runner-Seiten und Registry).
@@ -93,7 +101,7 @@ class NxRunner(McpSystem, r.AutoDispatcher):
         """ geladene und konfigurierte Runner als [{name, cls, loaded}] (z.B. fuer nxrunner tui) """
         loaded = self.instances
         runners = [{'name': name, 'cls': type(runner).__name__, 'loaded': True} for name, runner in loaded.items()]
-        runners += [{'name': name, 'cls': str(cls), 'loaded': False}
+        runners += [{'name': name, 'cls': mask_spec(cls), 'loaded': False}
                     for name, cls in self.classes.items() if name not in loaded]
         return self.success('ok', runners=sorted(runners, key=lambda x: x['name']))
 
@@ -126,7 +134,7 @@ class NxRunner(McpSystem, r.AutoDispatcher):
 
     def ui_data(self):
         instances = [{'name': name, 'cls': type(runner).__name__} for name, runner in self.instances.items()]
-        classes = [{'name': name, 'cls': str(cls)} for name, cls in self.classes.items() if name not in self.instances]
+        classes = [{'name': name, 'cls': mask_spec(cls)} for name, cls in self.classes.items() if name not in self.instances]
         return {
             'key': self.key,
             'instances': instances,
